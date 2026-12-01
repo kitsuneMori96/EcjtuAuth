@@ -104,6 +104,8 @@ void main() {
       for (var i = 0; i < 5; i++) {
         s.write('l$i');
       }
+      // 不等待落盘就结束，tearDown 删目录会与后台写入抢文件（曾偶发失败）。
+      await s.flush();
       expect(s.recentLines(10), ['l2', 'l3', 'l4']);
       expect(s.recentLines(2), ['l3', 'l4']);
     });
