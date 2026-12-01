@@ -58,6 +58,21 @@
 - Windows：`%APPDATA%\cn.kitsunemori\EcjtuAuth\logs\app.log`
 - Android：应用私有目录 `logs/app.log`
 
+### 可选：手动脚本版（Windows / PowerShell）
+
+不想装桌面端、或者想跑计划任务时，可以用仓库里的纯 PowerShell 版本——协议与判定逻辑相同，
+双击 bat 即登录，也可用于离线排查：
+
+```powershell
+cd scripts\windows-powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1   # 装到 %LOCALAPPDATA% 并建桌面快捷方式
+```
+
+详见 [scripts/windows-powershell/README.md](scripts/windows-powershell/README.md)。
+
+> 该版本遇到 `RetCode=Authentication fail` 时，可先用「试探服务类型.bat」确认账号后缀
+> （门户页展示的服务类型不一定等于 RADIUS 实际接受的账号后缀）。
+
 ## 功能
 
 - 一键认证 ECJTU 校园网与图书馆免费网络
@@ -114,6 +129,12 @@ lib/
     ├── account_screen.dart         # 账号设置
     ├── settings_screen.dart        # 系统设置 + 在线检测校准
     └── widgets/                    # 可复用组件
+
+scripts/
+├── windows-powershell/             # 可选的手动脚本版（PowerShell 5.1，双击 bat 登录）
+├── generate-android-keystore.sh
+├── publish-release.sh
+└── release.sh
 ```
 
 ## 开发

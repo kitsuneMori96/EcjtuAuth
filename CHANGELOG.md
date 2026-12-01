@@ -22,6 +22,10 @@
 - 新增 `log_view_test`（空态、渲染顺序、无嵌套滚动）
 - 测试数 103 → 112
 
+### 新增
+
+- **手动脚本版（Windows / PowerShell）**：`scripts/windows-powershell/`，纯 PS 5.1 实现同一套 eportal 协议，双击 bat 即登录；含 `-Suffix` 临时指定后缀、`-ProbeSuffixes` 试探服务类型、离线诊断采集与安装脚本。协议与判定规则同桌面端，配置独立（`%APPDATA%\EcjtuAuthScript\config.json`，DPAPI 加密）
+
 ## 1.3.1 - 2026-10-30
 
 本版是 1.3.0 之后的首个对外发布版本，包含 1.3.0 全部改动（明细见下节）与以下修复。
