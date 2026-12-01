@@ -40,6 +40,10 @@ class _EcjtuAuthAppState extends State<EcjtuAuthApp> {
   late final AutoConnectService service;
   late final NlmService nlmService;
 
+  /// 全应用共享一份凭据存储：账号页保存后，认证流程立刻能读到同一份缓存，
+  /// 而不是两个实例各自跨平台通道读三次。
+  final CredentialStore _credentials = CredentialStore();
+
   @override
   void initState() {
     super.initState();
@@ -52,7 +56,7 @@ class _EcjtuAuthAppState extends State<EcjtuAuthApp> {
     service = AutoConnectService(
       eportal: eportal,
       checker: NetworkChecker(eportal: eportal),
-      credentials: CredentialStore(),
+      credentials: _credentials,
       settings: SettingsStore(widget.prefs),
       nlmService: nlmService,
       currentSsid: probe.currentSsid,
@@ -92,7 +96,7 @@ class _EcjtuAuthAppState extends State<EcjtuAuthApp> {
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
       themeMode: ThemeMode.system,
-      home: HomeShell(service: service),
+      home: HomeShell(service: service, credentialStore: _credentials),
     );
   }
 
@@ -106,9 +110,14 @@ class _EcjtuAuthAppState extends State<EcjtuAuthApp> {
 
 /// 底部导航壳：主页 / 账号 / 设置。
 class HomeShell extends StatefulWidget {
-  const HomeShell({super.key, required this.service});
+  const HomeShell({
+    super.key,
+    required this.service,
+    required this.credentialStore,
+  });
 
   final AutoConnectService service;
+  final CredentialStore credentialStore;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -117,16 +126,12 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
 
-  CredentialStore? _credentialStore;
-
-  CredentialStore get _store => _credentialStore ??= CredentialStore();
-
   @override
   Widget build(BuildContext context) {
     final pages = [
       HomeScreen(service: widget.service),
       AccountScreen(
-        credentialStore: _store,
+        credentialStore: widget.credentialStore,
         onSaved: () => widget.service.connectNow(source: 'account-saved'),
       ),
       SettingsScreen(service: widget.service),
