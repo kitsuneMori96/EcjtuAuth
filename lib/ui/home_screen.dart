@@ -24,8 +24,17 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   CurrentNetwork? _network;
   String? _ssid;
+
+  /// 上一次真正渲染过的字段快照，用来判断需不需要重建。
   NetState? _seenState;
   String? _seenSsid;
+  bool? _seenBusy;
+  String? _seenDetail;
+  String? _seenLog;
+
+  /// 网络探测单飞：service 每次 notify 都可能触发探测，
+  /// 不合并的话一次认证会同时打出好几条 netsh。
+  bool _probing = false;
 
   @override
   void initState() {
@@ -54,18 +63,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   /// 网络快照能区分「没有 WiFi」和「有 WiFi 但读不到名字」，SSID 单查做不到。
   Future<void> _refreshNetwork() async {
-    final net = await widget.service.probeNetwork();
-    if (!mounted) return;
-    if (net != null) {
-      setState(() => _network = net);
-      return;
+    if (_probing) return;
+    _probing = true;
+    try {
+      final net = await widget.service.probeNetwork();
+      if (!mounted) return;
+      if (net != null) {
+        final same = _network?.type == net.type &&
+            _network?.ssid == net.ssid &&
+            _network?.ssidVisible == net.ssidVisible;
+        if (!same) setState(() => _network = net);
+        return;
+      }
+      final ssid = await widget.service.probeSsid();
+      if (!mounted) return;
+      if (_network != null || _ssid != ssid) {
+        setState(() {
+          _network = null;
+          _ssid = ssid;
+        });
+      }
+    } finally {
+      _probing = false;
     }
-    final ssid = await widget.service.probeSsid();
-    if (!mounted) return;
-    setState(() {
-      _network = null;
-      _ssid = ssid;
-    });
   }
 
   /// 在线却什么都读不到 → 有线连接（Windows 的 WLAN 查询给不出以太网）；
@@ -95,19 +115,34 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _onServiceChanged() {
     if (!mounted) return;
+    final service = widget.service;
     // 网络事件本身带回 SSID，换网后无需再探测一次即可刷新界面。
-    final eventSsid = widget.service.lastSsid;
-    if (eventSsid != null && eventSsid.isNotEmpty && eventSsid != _ssid) {
-      setState(() => _ssid = eventSsid);
-    }
-    final state = widget.service.state;
-    if (state != _seenState || eventSsid != _seenSsid) {
-      _seenState = state;
-      _seenSsid = eventSsid;
-      // 事件只带 SSID，网络类型与名称可见性只有查询接口能给。
-      unawaited(_refreshNetwork());
-    }
-    setState(() {});
+    final eventSsid = service.lastSsid;
+    final firstLog = service.logLines.isEmpty ? null : service.logLines.first;
+
+    // service 每写一行日志都会 notify；先比对界面上真正可见的字段，
+    // 只有它们变了才重建，避免日志刷屏时整页反复重排。
+    final changed = service.state != _seenState ||
+        service.busy != _seenBusy ||
+        service.statusDetail != _seenDetail ||
+        eventSsid != _seenSsid ||
+        firstLog != _seenLog;
+    if (!changed) return;
+
+    _seenState = service.state;
+    _seenBusy = service.busy;
+    _seenDetail = service.statusDetail;
+    _seenSsid = eventSsid;
+    _seenLog = firstLog;
+
+    final ssidChanged =
+        eventSsid != null && eventSsid.isNotEmpty && eventSsid != _ssid;
+    setState(() {
+      if (ssidChanged) _ssid = eventSsid;
+    });
+    // 事件只带 SSID，网络类型与名称可见性只有查询接口能给；
+    // 状态变化（检查中/已在线）不代表网络变了，不必每次都探测。
+    if (ssidChanged) unawaited(_refreshNetwork());
   }
 
   Future<void> _refreshAll() async {
