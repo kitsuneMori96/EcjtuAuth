@@ -696,6 +696,9 @@ class AutoConnectService extends ChangeNotifier {
     _disposed = true;
     _retryTimer?.cancel();
     _nlmSubscription?.cancel();
+    // 退出前把排队中的日志落盘，否则最后几条（往往正是失败原因）会丢。
+    final store = _logStore;
+    if (store != null) unawaited(store.flush());
     super.dispose();
   }
 }
