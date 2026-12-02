@@ -102,6 +102,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoShortcut
 MAC 第一次算好后写进配置（`lastIp` / `lastMac`），之后直接复用。所以从第二次起，
 脚本干的活就是「一条 POST + 一条跳转页」，实测整条命令（含 PowerShell 启动）约 0.7 秒。
 
+有些 AC 会把「没有门户会话 Cookie 的第一次 POST」挂住不回，最坏要等满超时才返回。
+脚本会在一次回退成功后把「这台机器直接认证不通过」记进配置（`noFastPost` + `noFastPostIp`），
+之后直接走「取页面 → 带会话认证」，不再浪费那一次超时；换 IP 后会自动重新尝试快路径。
+
+排障时加 `-Diagnose`，每一步都会带上累计毫秒数：
+
+```
+    [  216 ms] 本机地址 10.32.18.6，MAC 40-ec-99-ed-17-0f
+    [  383 ms] 第一次认证：133 ms → HTTP 302
+    [  421 ms] 取门户页 32 ms
+    [  763 ms] 第二次认证：18 ms → HTTP 302
+```
+
 ## 诊断
 
 双击「收集诊断数据」会把门户页原文、登录请求（`upass` 已打码）、响应 302 与跳转页、
