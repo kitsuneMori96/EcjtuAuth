@@ -28,6 +28,8 @@ function New-DefaultConfig {
         portalPagePort    = 80
         offlinePageLength = 3661
         freeAccess        = 'auto'
+        lastIp            = ''
+        lastMac           = ''
     }
 }
 
@@ -337,19 +339,29 @@ function Get-ReturnInfo {
 
 function Get-ReturnHint([string]$RetCode) {
     if (-not $RetCode) { return '' }
-    if ($RetCode -match '(?i)authentication\s*fail') {
-        return '运营商侧拒绝（Authentication fail）：AC 收到 RADIUS 拒绝，最常见原因是「账号后缀/服务类型」和账号的实际类型对不上（门户展示的 校园用户@xyw / 校园电信@dx / 校园联通@lt 并不一定适用于本账号）。可依次试 -Suffix telecom / -Suffix none(无后缀) / -Suffix xyw（bat 里别写 @，每次间隔几秒，别连刷），或直接跑 -ProbeSuffixes。'
-    }
-    if ($RetCode -match 'code\[0?02\]') { return '运营商侧：账号欠费或停机。' }
-    if ($RetCode -match 'code\[0?03\]') { return '运营商侧：在线数已达上限（可能有其他设备占用）。' }
-    if ($RetCode -match 'code\[0?04\]') { return '运营商侧：密码错误。' }
-    if ($RetCode -match 'code\[0?05\]|code\[0?06\]') { return '运营商侧：端口/客户端绑定限制，需在自助服务平台解绑。' }
-    if ($RetCode -match 'code\[041\]') { return '运营商侧账号状态异常（常见于欠费/停机）。' }
-    if ($RetCode -match 'code\[052\]') { return '运营商侧拒绝（CHAP 错误）：常见原因是密码不对或运营商选择不对。' }
-    if ($RetCode -match '(?i)timeout') { return '运营商认证超时：可能是账号欠费或运营商系统繁忙。' }
-    if ($RetCode -match 'code\[062\]') { return '运营商侧拒绝（code 062）。请确认：官方登录页是否也报同样错误；是否有其他设备在线占用名额；宽带是否欠费或绑定异常。' }
-    if ($RetCode -match '(?i)ldap|passwd|password|密码') { return '校园网账号或密码错误。' }
-    return '请把这一行 RetCode 反馈给校园网网络中心 / 运营商。'
+    if ($RetCode -match '(?i)authentication\s*fail') { return '运营商拒绝了认证：账号的服务类型和这个账号的实际类型不一致' }
+    if ($RetCode -match 'code\[0?02\]') { return '账号欠费或已停机' }
+    if ($RetCode -match 'code\[0?03\]') { return '同时在线的设备数已达上限' }
+    if ($RetCode -match 'code\[0?04\]') { return '密码不正确' }
+    if ($RetCode -match 'code\[0?05\]|code\[0?06\]') { return '账号绑定了端口或客户端，需要先解绑' }
+    if ($RetCode -match 'code\[041\]') { return '账号状态异常（常见于欠费或停机）' }
+    if ($RetCode -match 'code\[052\]') { return '密码不正确，或服务类型选错了' }
+    if ($RetCode -match '(?i)timeout') { return '运营商认证超时' }
+    if ($RetCode -match 'code\[062\]') { return '账号已经在别的地方登录了' }
+    if ($RetCode -match '(?i)ldap|passwd|password|密码') { return '学号或密码不正确' }
+    return '服务器没有接受这次认证'
+}
+
+function Get-ReturnAdvice([string]$RetCode) {
+    if (-not $RetCode) { return '运行「收集诊断数据.bat」，把生成的目录发给我们。' }
+    if ($RetCode -match '(?i)authentication\s*fail|code\[052\]') { return '运行「试探服务类型.bat」，它会自动试出能通过的那一种。' }
+    if ($RetCode -match 'code\[0?02\]|code\[041\]') { return '确认这个账号是否欠费或停机，处理后再试。' }
+    if ($RetCode -match 'code\[0?03\]') { return '先在手机或其他电脑上退出登录，再试一次。' }
+    if ($RetCode -match 'code\[0?04\]|(?i)ldap|passwd|password|密码') { return '运行「设置账号.bat」，重新输入学号和密码。' }
+    if ($RetCode -match 'code\[0?05\]|code\[0?06\]') { return '到学校自助服务平台解除端口或客户端绑定后再试。' }
+    if ($RetCode -match 'code\[062\]') { return '先在别的设备退出登录，或者等旧会话超时后再试。' }
+    if ($RetCode -match '(?i)timeout') { return '稍等一会儿再试，同时确认账号没有欠费。' }
+    return '运行「收集诊断数据.bat」，把生成的目录发给我们。'
 }
 
 function Test-Internet {
@@ -376,37 +388,96 @@ function Get-PortalMac([string]$Html) {
     return ($m.Groups[1].Value.ToLowerInvariant() -replace '^(.{2})(.{2})(.{2})(.{2})(.{2})(.{2})$', '$1-$2-$3-$4-$5-$6')
 }
 
-function Get-LocalMac {
+# 枚举网卡有 100 ms 以上的固定开销，所以只在确有必要时才做；
+# 登录脚本会优先用「去门户的路由出口地址」拿到本机 IP，再把 MAC 结果缓存进配置。
+function Test-CampusAdapter($Nic) {
+    if ($Nic.OperationalStatus -ne 'Up') { return $false }
+    if ($Nic.NetworkInterfaceType -notin @('Wireless80211', 'Ethernet')) { return $false }
+    if ($Nic.Name -match '(?i)vEthernet|WSL|Hyper-V|VMware|VirtualBox|Loopback|Bluetooth|TAP|VPN|Tailscale|ZeroTier|Npcap|内核调试') { return $false }
+    foreach ($gw in $Nic.GetIPProperties().GatewayAddresses) {
+        if ($gw.Address -and $gw.Address.ToString() -ne '0.0.0.0') { return $true }
+    }
+    return $false
+}
+
+function Get-NicIpv4($Nic) {
+    foreach ($ua in $Nic.GetIPProperties().UnicastAddresses) {
+        if ($ua.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+        $a = $ua.Address.ToString()
+        if ($a -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') { return $a }
+    }
+    return ''
+}
+
+function Format-MacHex([string]$Hex) {
+    if (-not $Hex -or $Hex.Length -ne 12) { return '' }
+    return ($Hex.ToLowerInvariant() -replace '^(.{2})(.{2})(.{2})(.{2})(.{2})(.{2})$', '$1-$2-$3-$4-$5-$6')
+}
+
+# 本机发往门户时实际使用的源地址（不需要抓页面，也不依赖网卡枚举）
+function Get-RouteLocalIp {
+    param([string]$HostName, [int]$Port = 80)
+    if (-not $HostName) { return '' }
+    $addr = $null
+    if (-not [System.Net.IPAddress]::TryParse($HostName, [ref]$addr)) {
+        try {
+            $addr = @([System.Net.Dns]::GetHostAddresses($HostName)) |
+                Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } |
+                Select-Object -First 1
+        } catch { return '' }
+    }
+    if (-not $addr) { return '' }
+    $sock = $null
+    try {
+        $sock = New-Object System.Net.Sockets.Socket(
+            [System.Net.Sockets.AddressFamily]::InterNetwork,
+            [System.Net.Sockets.SocketType]::Dgram,
+            [System.Net.Sockets.ProtocolType]::Udp)
+        $sock.Connect((New-Object System.Net.IPEndPoint($addr, $Port)))
+        $local = $sock.LocalEndPoint
+        if ($local) { return ([System.Net.IPEndPoint]$local).Address.ToString() }
+    } catch { } finally { if ($sock) { $sock.Dispose() } }
+    return ''
+}
+
+# 一次枚举同时完成「按 IP 找 MAC」和「挑一块能上网的网卡」，避免重复枚举
+function Resolve-LocalMac([string]$Ip) {
+    $fallback = ''
     try {
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
             if ($nic.OperationalStatus -ne 'Up') { continue }
-            if ($nic.NetworkInterfaceType -notin @('Wireless80211', 'Ethernet')) { continue }
-            $campus = $false
-            foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
-                if ($ua.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
-                if ($ua.Address.ToString() -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') { $campus = $true }
-            }
-            if (-not $campus) { continue }
-            $hex = $nic.GetPhysicalAddress().ToString()
-            if ($hex.Length -eq 12) {
-                return ($hex.ToLowerInvariant() -replace '^(.{2})(.{2})(.{2})(.{2})(.{2})(.{2})$', '$1-$2-$3-$4-$5-$6')
-            }
+            $mac = Format-MacHex ($nic.GetPhysicalAddress().ToString())
+            if (-not $mac) { continue }
+            $nicIp = Get-NicIpv4 $nic
+            if ($Ip -and $nicIp -and $nicIp -eq $Ip) { return $mac }
+            if (-not $nicIp) { continue }
+            if (-not (Test-CampusAdapter $nic)) { continue }
+            if ($nic.NetworkInterfaceType -eq 'Wireless80211') { $fallback = $mac }
+            elseif (-not $fallback) { $fallback = $mac }
         }
     } catch { }
-    return ''
+    return $fallback
+}
+
+function Get-MacForIp([string]$Ip) {
+    return (Resolve-LocalMac $Ip)
+}
+
+function Get-LocalMac {
+    return (Resolve-LocalMac '')
 }
 
 function Get-LocalCampusIp {
     try {
+        $eth = ''
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-            if ($nic.OperationalStatus -ne 'Up') { continue }
-            if ($nic.NetworkInterfaceType -notin @('Wireless80211', 'Ethernet')) { continue }
-            foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
-                if ($ua.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
-                $a = $ua.Address.ToString()
-                if ($a -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') { return $a }
-            }
+            if (-not (Test-CampusAdapter $nic)) { continue }
+            $a = Get-NicIpv4 $nic
+            if (-not $a) { continue }
+            if ($nic.NetworkInterfaceType -eq 'Wireless80211') { return $a }
+            if (-not $eth) { $eth = $a }
         }
+        return $eth
     } catch { }
     return ''
 }
