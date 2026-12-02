@@ -39,8 +39,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoShortcut
 1. 连接 `ECJTU-Stu` 或 `EcjtuLib_Free`
 2. 双击「设置账号」（首次必需），填写学号、密码、运营商
 3. 双击「登录校园网」
-   - 已在线会直接提示并退出（退出码 0）
-   - 图书馆 `EcjtuLib_Free` 自动按免费网络处理（不加后缀）
+
+脚本的步骤是「先认证、后检查」：读配置 → 立刻用本机地址发认证请求 → 看结果。
+只有认证没通过时才去抓门户页做诊断，所以正常情况下一条 `POST`（加一次跳转页）就结束，
+连上之后整条命令通常 1 秒内返回，不会在终端里刷一堆协议细节。
+
+- 图书馆 `EcjtuLib_Free` 自动按免费网络处理（不加后缀）
+- 失败时只给一行原因和一条下一步建议（例如「运行「试探服务类型.bat」」）
+- 想看协议细节（门户页面长度、实际使用的 IP/MAC、服务类型、服务器消息）时加 `-Diagnose`
 
 退出码：`0` 成功或已在线、`1` 认证失败、`2` 门户不可达 / 网络错误。
 
@@ -51,7 +57,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoShortcut
 | `-Suffix <值>` | 临时指定账号后缀：`telecom` / `xyw` / `dx` / `lt` / `none`（无后缀）。**bat 里不要写 `@`**，PowerShell 会把 `@xxx` 当 splat 报错，脚本会自动补 `@` |
 | `-ProbeSuffixes` | 依次试 `@telecom → 无后缀 → @xyw → @dx → @lt`，每次间隔 3 秒，命中即停 |
 | `-Operator campus\|cmcc\|telecom\|unicom` | 临时改运营商（进而决定默认后缀） |
-| `-Force` | 已在线也强制重新认证 |
+| `-Diagnose` | 输出协议细节（页面长度、IP/MAC、服务类型、服务器消息），排障时用 |
+| `-Force` | 保留兼容：现在每次都会先发认证请求，不再预先判断是否在线 |
 | `-SkipInternetCheck` | 跳过外网连通性辅助判定（离线时 204 探测会被门户劫持） |
 | `-PortalHost` / `-PortalPort` / `-OfflineLength` | 覆盖门户地址 / 登录端口 / 离线页基准长度 |
 
@@ -60,6 +67,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoShortcut
 ```powershell
 .\Login-ECJTU.ps1 -Suffix telecom
 .\Login-ECJTU.ps1 -ProbeSuffixes -NoPause
+.\Login-ECJTU.ps1 -Diagnose          # 想知道这次到底发了什么、服务器回了什么
 ```
 
 ## 关于账号后缀（容易踩坑）
@@ -77,13 +85,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1 -NoShortcut
 
 ## 判定登录成功
 
-POST 返回 302 只代表请求被受理。脚本随后重取门户首页：
+先看认证响应本身：`Location` 里带 `RetCode` 就是失败；302 跳到 `Dr.COMWebLoginID_3`
+成功页就是成功——这一步就能结束，不用再抓页面。
+
+拿不到明确成功页时，才取一次门户首页复核：
 
 - 标题含「注销」→ 在线
 - 标题含「登录」→ 离线
-- 标题为空 → 退化为比较页面长度（离线基准默认 3661 字节）
+- 标题为空 → 比较页面长度（离线基准默认 3661 字节）
 
-外网 `generate_204` 只作辅助：离线时该请求会被门户劫持成 302，不能单独作为判断依据。
+外网 `generate_204` 只作最后兜底：离线时该请求会被门户劫持成 302，不能单独作为判断依据。
+
+## 速度
+
+本机地址用「到门户的路由出口地址」直接取（UDP `connect`，不发包），不抓页面、不调 `netsh`；
+MAC 第一次算好后写进配置（`lastIp` / `lastMac`），之后直接复用。所以从第二次起，
+脚本干的活就是「一条 POST + 一条跳转页」，实测整条命令（含 PowerShell 启动）约 0.7 秒。
 
 ## 诊断
 
