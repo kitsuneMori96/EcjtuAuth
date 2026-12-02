@@ -32,7 +32,10 @@ function Write-Note([string]$Text, [string]$Color = 'DarkGray') {
 }
 
 function Write-Detail([string]$Text) {
-    if ($script:ShowDetails) { Write-Host ('    ' + $Text) -ForegroundColor DarkGray }
+    if ($script:ShowDetails) {
+        $ms = if ($script:Clock) { $script:Clock.ElapsedMilliseconds } else { 0 }
+        Write-Host ('    [{0,5} ms] {1}' -f $ms, $Text) -ForegroundColor DarkGray
+    }
 }
 
 function Stop-Script([int]$Code) {
@@ -130,6 +133,19 @@ function Test-NowOnline($Cfg, [string]$BaseUrl) {
     } catch { return $false }
 }
 
+function Set-FastPostSkip($Cfg, [string]$Ip) {
+    $Cfg.noFastPost = $true
+    $Cfg.noFastPostIp = $Ip
+    try { Save-Config $Cfg } catch { }
+}
+
+function Clear-FastPostSkip($Cfg) {
+    if (-not $Cfg.noFastPost) { return }
+    $Cfg.noFastPost = $false
+    $Cfg.noFastPostIp = ''
+    try { Save-Config $Cfg } catch { }
+}
+
 function Invoke-Setup($Cfg) {
     Write-Host ''
     Write-Host '  设置账号' -ForegroundColor Cyan
@@ -177,12 +193,15 @@ function Invoke-Setup($Cfg) {
     $Cfg.username = $username
     $Cfg.operator = $op
     $Cfg.passwordEnc = (ConvertFrom-SecureString -SecureString $sec)
+    $Cfg.noFastPost = $false
+    $Cfg.noFastPostIp = ''
     Save-Config $Cfg
     Write-Note '账号已保存' 'Green'
 }
 
 function Invoke-Main {
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $script:Clock = $clock
 
     $cfg = Merge-Config (Read-Config)
     if ($Operator) { $cfg.operator = $Operator }
@@ -216,45 +235,41 @@ function Invoke-Main {
     if ($script:SuffixProvided) { $over['Override'] = $script:SuffixOverride }
     if ($script:UsePortalSuffix) { $over['UsePortal'] = $true }
 
-    # —— 第一步：只做本地准备工作（取本机 IP / MAC），然后立刻发认证请求
+    # —— 第一步：只做本地准备工作，然后立刻发认证请求
+    # 本机地址走路由出口（1 ms 级）；MAC 只从缓存取，不在这里枚举网卡（省 200~900 ms）
     $ip = Get-RouteLocalIp $cfg.portalHost $cfg.portalPagePort
     if (-not $ip) { $ip = Get-LocalCampusIp }
     $mac = ''
-    if ($ip) {
-        if ($cfg.lastIp -eq $ip -and $cfg.lastMac) {
-            $mac = $cfg.lastMac
-        } else {
-            $mac = Resolve-LocalMac $ip
-            if ($mac) {
-                $cfg.lastIp = $ip
-                $cfg.lastMac = $mac
-                try { Save-Config $cfg } catch { }
-            }
-        }
-    }
+    if ($ip -and $cfg.lastIp -eq $ip -and $cfg.lastMac) { $mac = $cfg.lastMac }
     $suffixInfo = Resolve-OperatorSuffix $cfg $null @over
-    Write-Detail ('本机地址 {0}，MAC {1}' -f $(if ($ip) { $ip } else { '未知' }), $(if ($mac) { $mac } else { '未知' }))
+    Write-Detail ('本机地址 {0}，MAC {1}' -f $(if ($ip) { $ip } else { '未知' }), $(if ($mac) { $mac } else { '缓存未命中' }))
 
     $attempt = $null
     $sendError = $null
-    if ($ip) {
+    $skipFast = $cfg.noFastPost -and ($cfg.noFastPostIp -eq $ip)
+    if ($skipFast) {
+        if ($ip) { Write-Detail '这台机器上直接认证不通过，这次先取门户页再认证' }
+    } elseif ($ip) {
         try {
-            $attempt = Send-LoginAttempt $cfg $ip $mac $plain $suffixInfo.Suffix $false '' 3
-            Write-Detail ('认证请求：{0} ms → HTTP {1}' -f $attempt.Ms, $attempt.StatusCode)
+            $attempt = Send-LoginAttempt $cfg $ip $mac $plain $suffixInfo.Suffix $false '' 1.5
+            Write-Detail ('第一次认证：{0} ms → HTTP {1}' -f $attempt.Ms, $attempt.StatusCode)
         } catch {
             $sendError = $_.Exception.Message
-            Write-Detail ('认证请求未送达：' + $sendError)
+            Write-Detail ('第一次认证未送达：' + $sendError)
         }
     }
 
     if (Test-LoginSuccess $attempt) {
         Write-Detail ('服务类型 ' + (Get-SuffixLabel $suffixInfo.Suffix))
+        Clear-FastPostSkip $cfg
         Complete-Success $clock
     }
 
     # —— 第二步：看门户页确认结果（成功页没拿到时才需要）
     $snap = $null
+    $snapSw = [Diagnostics.Stopwatch]::StartNew()
     try { $snap = Get-PortalSnapshot $cfg $baseUrl 5 } catch { $snap = $null }
+    if ($snap) { Write-Detail ('取门户页 {0} ms' -f $snapSw.ElapsedMilliseconds) }
 
     if ($snap -and $snap.Online) {
         Complete-Success $clock '原本就在线，无需重复认证'
@@ -282,6 +297,15 @@ function Invoke-Main {
 
     # 门户页给出的 IP / MAC 是 AC 视角的值，优先用它
     $retryIp = if ($snap.Ip) { $snap.Ip } else { $ip }
+    # 本机 MAC 到这一步才枚举（首次运行），算出来就缓存，之后的快路径直接用
+    if (-not $mac -and $ip) {
+        $mac = Resolve-LocalMac $ip
+        if ($mac) {
+            $cfg.lastIp = $ip
+            $cfg.lastMac = $mac
+            try { Save-Config $cfg } catch { }
+        }
+    }
     $retryMac = if ($snap.Mac) { $snap.Mac } elseif ($mac) { $mac } else { '00-00-00-00-00-00' }
     $cookie = ''
     try { $cookie = $snap.Page.Cookies } catch { }
@@ -327,7 +351,7 @@ function Invoke-Main {
     $failure = $attempt
 
     if (-not $sameAsFirst) {
-        Write-Note '换一组参数再试一次…'
+        if (-not $cfg.noFastPost) { Write-Detail '换一组参数再认证一次' }
         $attempt2 = $null
         try {
             $attempt2 = Send-LoginAttempt $cfg $retryIp $retryMac $plain $retrySuffix.Suffix $free $cookie
@@ -338,9 +362,11 @@ function Invoke-Main {
         $failure = $attempt2
         if (Test-LoginSuccess $attempt2) {
             Write-Detail ('服务类型 ' + (Get-SuffixLabel $(if ($free) { '' } else { $retrySuffix.Suffix })))
+            if (-not $skipFast) { Set-FastPostSkip $cfg $ip }
             Complete-Success $clock
         }
         if (Test-NowOnline $cfg $baseUrl) {
+            if (-not $skipFast) { Set-FastPostSkip $cfg $ip }
             Complete-Success $clock
         }
     }

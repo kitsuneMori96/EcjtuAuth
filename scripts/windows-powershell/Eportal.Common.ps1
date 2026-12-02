@@ -30,6 +30,8 @@ function New-DefaultConfig {
         freeAccess        = 'auto'
         lastIp            = ''
         lastMac           = ''
+        noFastPost        = $false
+        noFastPostIp      = ''
     }
 }
 
