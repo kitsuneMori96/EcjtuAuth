@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:ecjtu_auth/models/campus_account.dart';
 import 'package:ecjtu_auth/models/operator.dart';
 import 'package:ecjtu_auth/services/credential_store.dart';
@@ -13,12 +15,17 @@ class _CountingStorage extends TestFlutterSecureStoragePlatform {
   int writes = 0;
   int deletes = 0;
 
+  /// 非空时所有读取挂起到 [Completer.complete]，用于模拟慢速平台通道。
+  Completer<void>? gate;
+
   @override
   Future<String?> read({
     required String key,
     required Map<String, String> options,
-  }) {
+  }) async {
     reads++;
+    final pending = gate;
+    if (pending != null) await pending.future;
     return super.read(key: key, options: options);
   }
 
@@ -136,6 +143,43 @@ void main() {
       expect(await store.read(), isNull);
       expect(await store.read(), isNull);
       expect(storage.reads, 3);
+    });
+
+    test('C7: 读取途中保存，旧读取结果不覆盖新缓存', () async {
+      final store = CredentialStore();
+      storage.gate = Completer<void>();
+
+      final pending = store.read();
+      expect(storage.reads, 1, reason: '加载应停在平台通道上');
+
+      const updated = CampusAccount(
+        username: '20230002',
+        password: 'newpass',
+        operator: Operator.telecom,
+      );
+      await store.save(updated);
+
+      storage.gate!.complete();
+      storage.gate = null;
+
+      final result = await pending;
+      expect(result?.username, '20230002', reason: '在途加载不得返回旧值');
+      expect((await store.read())?.username, '20230002');
+      expect(storage.reads, 3, reason: '只有一次加载，之后都命中缓存');
+    });
+
+    test('C8: 读取途中 invalidate，重新读取平台', () async {
+      final store = CredentialStore();
+      storage.gate = Completer<void>();
+
+      final pending = store.read();
+      store.invalidate();
+      storage.gate!.complete();
+      storage.gate = null;
+
+      final result = await pending;
+      expect(result?.username, _account.username);
+      expect(storage.reads, 6, reason: '过期加载丢弃后应重读三趟');
     });
   });
 }
