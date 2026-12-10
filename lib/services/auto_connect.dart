@@ -369,9 +369,10 @@ class AutoConnectService extends ChangeNotifier {
     final totalSw = Stopwatch()..start();
     try {
       // 手动「一键认证」强制覆盖网络类型判定（VPN 等场景下蜂窝也能访问 portal）。
+      // 唤醒后系统网卡枚举滞后，常把真实 WiFi 误报为 none，认证必须照发。
       return await _doLogin(
         totalSw,
-        force: source == 'manual',
+        force: source == 'manual' || source == 'wake',
       ).timeout(_overallTimeout);
     } on TimeoutException {
       log('连接超时（${_overallTimeout.inSeconds}s），请重试');

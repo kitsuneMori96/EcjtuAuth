@@ -720,6 +720,45 @@ void main() {
       });
     });
 
+    test('唤醒后网络类型误报 none 仍发起认证', () {
+      fakeAsync((async) {
+        final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+        final nlm = _FakeNlm(
+          const CurrentNetwork(
+            type: NetworkType.none,
+            ssid: '',
+            ssidVisible: false,
+          ),
+        );
+        final service = _makeServiceSync(
+          async,
+          eportal: eportal,
+          nlmService: nlm,
+          settings: const AppSettings(offlinePageLength: 100),
+        );
+
+        // 网卡枚举滞后时系统会报 none，这不是真实断网，不能据此跳过认证。
+        nlm.emit('wake', '', NetworkType.none);
+        async.flushMicrotasks();
+        async.elapse(const Duration(seconds: 2));
+        async.flushMicrotasks();
+
+        expect(
+          eportal.fetchCount,
+          greaterThan(0),
+          reason: '唤醒后即使探测到 none 也必须请求 portal',
+        );
+        expect(
+          service.logLines.any((line) => line.contains('不发起认证')),
+          isFalse,
+        );
+
+        async.elapse(const Duration(milliseconds: 400));
+        expect(service.state, NetState.online);
+        service.dispose();
+      });
+    });
+
     test('5 秒内重复亮屏事件被去抖', () {
       fakeAsync((async) {
         final nlm = _FakeNlm();
