@@ -181,18 +181,15 @@ class AutoConnectService extends ChangeNotifier {
       return ConnectOutcome.noAccount;
     }
 
-    // 只有明确是蜂窝或没有网络时才跳过认证：
-    // unknown 是老原生包/通道异常，ethernet 是有线校园网，两者都要走原流程。
+    // 只有明确是蜂窝才跳过认证。
+    // none 不可信：连上校园 WiFi 但未认证时，系统报告的连通性本来就是 None，
+    // 拿它当「没网」跳过会死循环（不认证 → 没外网 → 报 none → 不认证）。
+    // unknown 是老原生包/通道异常，ethernet 是有线校园网，同样走原流程。
     if (!force) {
       final network = await probeNetwork();
-      if (network != null &&
-          (network.type == NetworkType.cellular ||
-              network.type == NetworkType.none)) {
-        final text = network.type == NetworkType.cellular
-            ? '当前为移动数据，未连接校园网'
-            : '当前没有可用网络';
+      if (network != null && network.type == NetworkType.cellular) {
         log('网络类型 ${network.type.name}，不发起认证');
-        _updateStatus(NetState.noCampusWifi, detail: text);
+        _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
         return ConnectOutcome.notOnCampus;
       }
     }
@@ -430,11 +427,10 @@ class AutoConnectService extends ChangeNotifier {
     } else if (outcome == ConnectOutcome.portalUnreachable ||
         outcome == ConnectOutcome.notOnCampus) {
       _authFailStreak = 0;
-      // 蜂窝/断网时重试毫无意义，等 NLM 事件把网络切回来再试，避免锁屏 doze 期间空转。
+      // 蜂窝时重试毫无意义，等 NLM 事件把网络切回来再试，避免锁屏 doze 期间空转。
+      // none 不在此列：门前未认证的校园 WiFi 系统本来就报 none。
       final network = await probeNetwork();
-      if (network != null &&
-          (network.type == NetworkType.cellular ||
-              network.type == NetworkType.none)) {
+      if (network != null && network.type == NetworkType.cellular) {
         log('网络类型 ${network.type.name}，暂停自动重试，等待网络切换');
         return;
       }
@@ -650,14 +646,11 @@ class AutoConnectService extends ChangeNotifier {
     } else if (event.isConnected) {
       // 「默认网络改为蜂窝」也会发 connected（ssid 为空）。此时校园网必然已断，
       // 但不能让卡片继续停在「已在线 / 旧 SSID」，也不需要发起认证或排重试。
-      if (event.type == NetworkType.cellular ||
-          event.type == NetworkType.none) {
-        final text = event.type == NetworkType.cellular
-            ? '当前为移动数据，未连接校园网'
-            : '当前没有可用网络';
+      // none 不跳过：门前未认证的校园 WiFi 系统就报 none，跳过等于永不认证。
+      if (event.type == NetworkType.cellular) {
         log('默认网络切换为 ${event.type.name}，跳过认证');
         cancelAutoRetry();
-        _updateStatus(NetState.noCampusWifi, detail: text);
+        _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
         return;
       }
       startAutoRetry();

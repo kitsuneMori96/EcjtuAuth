@@ -152,7 +152,8 @@ class _Case {
   bool get expectsRequest {
     if (!hasAccount) return false;
     if (manual) return true;
-    return type != NetworkType.cellular && type != NetworkType.none;
+    // none 是未认证校园 WiFi 的系统误报，不能据此跳过；只有蜂窝才跳过。
+    return type != NetworkType.cellular;
   }
 
   @override
@@ -397,6 +398,27 @@ void main() {
       service.dispose();
     });
 
+    test('connected 事件类型误报 none：仍发起认证', () async {
+      final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+      final nlm = _FakeNlm();
+      final service = await _makeService(
+        eportal: eportal,
+        nlmService: nlm,
+        settings: const AppSettings(offlinePageLength: 100),
+      );
+
+      nlm.emit('connected', 'ECJTU-Stu', NetworkType.none);
+      await _waitUntil(() => service.state == NetState.online);
+
+      expect(eportal.fetchCount, greaterThan(0));
+      expect(eportal.loginCount, 1);
+      expect(
+        service.logLines.any((line) => line.contains('默认网络切换为 none')),
+        isFalse,
+      );
+      service.dispose();
+    });
+
     test('检查入口记录触发来源', () async {
       final eportal = _FakeEportal(['x' * 100]);
       final nlm = _FakeNlm();
@@ -566,11 +588,12 @@ void main() {
         manual: false,
         outcome: ConnectOutcome.notOnCampus,
       ),
+      // 未认证校园 WiFi 系统会报 none，必须照常认证（不代表真的没网）。
       _Case(
         NetworkType.none,
         hasAccount: true,
         manual: false,
-        outcome: ConnectOutcome.notOnCampus,
+        outcome: ConnectOutcome.success,
       ),
       // 手动一键认证不看网络类型（VPN 场景），蜂窝上也照发。
       _Case(
