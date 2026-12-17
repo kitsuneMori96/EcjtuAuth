@@ -1,13 +1,23 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include "nlm_monitor.h"
 
-#include <windows.h>
+#include <iphlpapi.h>
+#include <iptypes.h>
+#include <netioapi.h>
 
 #include <flutter/encodable_value.h>
 
-#include <array>
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -18,6 +28,9 @@ constexpr char kMethodChannelName[] = "ecjtu_auth/network_methods";
 constexpr int kPollFastMs = 2000;
 constexpr int kPollSlowMs = 8000;
 constexpr int kFastPollsAfterChange = 5;
+constexpr UINT kDispatchMessage = WM_APP + 42;
+constexpr wchar_t kDispatchWindowClass[] =
+    L"EcjtuAuth_NlmMonitorDispatchWindow";
 
 std::string RunCommand(const std::wstring& cmd) {
   STARTUPINFOW si = {};
@@ -96,6 +109,67 @@ bool ParseConnected(const std::string& output) {
          output.find("已連線") != std::string::npos;
 }
 
+std::string HexBytes(const unsigned char* bytes, size_t length) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(length * 2);
+  for (size_t i = 0; i < length; ++i) {
+    out.push_back(kHex[bytes[i] >> 4]);
+    out.push_back(kHex[bytes[i] & 0x0f]);
+  }
+  return out;
+}
+
+std::string EncodeSockaddr(const SOCKADDR* address) {
+  if (address == nullptr) return "";
+  std::ostringstream out;
+  out << address->sa_family << '/';
+  if (address->sa_family == AF_INET) {
+    const auto* in = reinterpret_cast<const SOCKADDR_IN*>(address);
+    out << HexBytes(reinterpret_cast<const unsigned char*>(&in->sin_addr),
+                    sizeof(in->sin_addr));
+  } else if (address->sa_family == AF_INET6) {
+    const auto* in6 = reinterpret_cast<const SOCKADDR_IN6*>(address);
+    out << HexBytes(reinterpret_cast<const unsigned char*>(&in6->sin6_addr),
+                    sizeof(in6->sin6_addr));
+    out << '/' << in6->sin6_scope_id;
+  } else {
+    out << "other";
+  }
+  return out.str();
+}
+
+std::string EncodeSockaddrInet(const SOCKADDR_INET& address) {
+  std::ostringstream out;
+  out << address.si_family << '/';
+  if (address.si_family == AF_INET) {
+    out << HexBytes(
+        reinterpret_cast<const unsigned char*>(&address.Ipv4.sin_addr),
+        sizeof(address.Ipv4.sin_addr));
+  } else if (address.si_family == AF_INET6) {
+    out << HexBytes(
+               reinterpret_cast<const unsigned char*>(&address.Ipv6.sin6_addr),
+               sizeof(address.Ipv6.sin6_addr))
+        << '/' << address.Ipv6.sin6_scope_id;
+  } else {
+    out << "other";
+  }
+  return out.str();
+}
+
+std::string NormalizeSsid(const std::string& ssid) {
+  size_t start = ssid.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) return "";
+  size_t end = ssid.find_last_not_of(" \t\r\n");
+  return ssid.substr(start, end - start + 1);
+}
+
+struct AdapterNetworkInfo {
+  std::string type;
+  ULONG ipv4_metric = 0;
+  ULONG ipv6_metric = 0;
+};
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -113,16 +187,20 @@ class NlmMonitor::NlmStreamHandler
       const flutter::EncodableValue* arguments,
       std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&&
           events) override {
-    std::lock_guard lock(monitor_->mutex_);
-    monitor_->event_sink_ = std::move(events);
+    {
+      std::lock_guard lock(monitor_->mutex_);
+      monitor_->event_sink_ = std::move(events);
+    }
+    // OnListen 在平台线程上执行；把启动阶段积压的事件同步投递出去。
+    monitor_->DispatchQueuedEvents();
     return nullptr;
   }
 
   std::unique_ptr<flutter::StreamHandlerError<flutter::EncodableValue>>
-  OnCancelInternal(
-      const flutter::EncodableValue* arguments) override {
+  OnCancelInternal(const flutter::EncodableValue* arguments) override {
     std::lock_guard lock(monitor_->mutex_);
     monitor_->event_sink_ = nullptr;
+    monitor_->queued_events_.clear();
     return nullptr;
   }
 
@@ -136,6 +214,8 @@ class NlmMonitor::NlmStreamHandler
 
 NlmMonitor::NlmMonitor(flutter::BinaryMessenger* messenger)
     : messenger_(messenger) {
+  CreateDispatchWindow();
+
   event_channel_ =
       std::make_unique<flutter::EventChannel<flutter::EncodableValue>>(
           messenger_, kEventChannelName,
@@ -159,14 +239,13 @@ NlmMonitor::NlmMonitor(flutter::BinaryMessenger* messenger)
               flutter::EncodableValue(GetCurrentSsid());
           result->Success(flutter::EncodableValue(map));
         } else if (call.method_name() == "getCurrentNetwork") {
-          // 与 Android 侧同结构；Windows 只解析 WLAN，
-          // 因此 type 只会是 wifi / none（有线/蜂窝不单独识别）。
           auto [connected, ssid] = GetWifiStatus();
+          const auto network = GetNetworkStatus(connected);
+          const auto& type = network.second;
           flutter::EncodableMap map;
-          map[flutter::EncodableValue("type")] = flutter::EncodableValue(
-              std::string(connected ? "wifi" : "none"));
+          map[flutter::EncodableValue("type")] = flutter::EncodableValue(type);
           map[flutter::EncodableValue("ssid")] =
-              flutter::EncodableValue(ssid);
+              flutter::EncodableValue(NormalizeSsid(ssid));
           // 已连上 WLAN 但 netsh 读不出名字（极少见）时 true/false 才有区别。
           map[flutter::EncodableValue("ssidVisible")] =
               flutter::EncodableValue(connected && !ssid.empty());
@@ -179,29 +258,110 @@ NlmMonitor::NlmMonitor(flutter::BinaryMessenger* messenger)
 
 NlmMonitor::~NlmMonitor() {
   Stop();
+  DestroyDispatchWindow();
+}
+
+bool NlmMonitor::CreateDispatchWindow() {
+  WNDCLASSEXW window_class = {};
+  window_class.cbSize = sizeof(window_class);
+  window_class.lpfnWndProc = &NlmMonitor::DispatchWndProc;
+  window_class.hInstance = ::GetModuleHandleW(nullptr);
+  window_class.lpszClassName = kDispatchWindowClass;
+
+  if (!::RegisterClassExW(&window_class) &&
+      ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    return false;
+  }
+
+  dispatch_window_ = ::CreateWindowExW(
+      0, kDispatchWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+      window_class.hInstance, this);
+  return dispatch_window_ != nullptr;
+}
+
+void NlmMonitor::DestroyDispatchWindow() {
+  if (dispatch_window_ != nullptr) {
+    ::DestroyWindow(dispatch_window_);
+    dispatch_window_ = nullptr;
+  }
+}
+
+LRESULT CALLBACK NlmMonitor::DispatchWndProc(HWND hwnd, UINT message,
+                                             WPARAM wparam, LPARAM lparam) {
+  if (message == WM_NCCREATE) {
+    auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+    ::SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                        reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+  } else if (message == kDispatchMessage) {
+    auto* monitor = reinterpret_cast<NlmMonitor*>(
+        ::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (monitor != nullptr) {
+      monitor->DispatchQueuedEvents();
+    }
+    return 0;
+  }
+  return ::DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+void NlmMonitor::DispatchQueuedEvents() {
+  std::deque<QueuedEvent> pending;
+  flutter::EventSink<flutter::EncodableValue>* sink = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    if (!event_sink_) return;
+    pending.swap(queued_events_);
+    sink = event_sink_.get();
+  }
+
+  while (!pending.empty() && sink != nullptr) {
+    QueuedEvent queued = std::move(pending.front());
+    pending.pop_front();
+
+    // type 与 Android 侧（MainActivity）保持同一套取值。
+    flutter::EncodableMap map;
+    map[flutter::EncodableValue("event")] =
+        flutter::EncodableValue(queued.event);
+    map[flutter::EncodableValue("ssid")] =
+        flutter::EncodableValue(queued.ssid);
+    map[flutter::EncodableValue("type")] =
+        flutter::EncodableValue(queued.type);
+    sink->Success(flutter::EncodableValue(map));
+  }
 }
 
 void NlmMonitor::Start() {
-  if (running_) return;
-  running_ = true;
+  if (running_.exchange(true)) return;
 
   auto [wifiConnected, wifiSsid] = GetWifiStatus();
+  auto [networkSignature, networkType] = GetNetworkStatus(wifiConnected);
+  const std::string normalizedSsid =
+      wifiConnected ? NormalizeSsid(wifiSsid) : std::string();
   {
     std::lock_guard lock(mutex_);
     last_connected_ = wifiConnected;
-    last_ssid_ = wifiConnected ? wifiSsid : std::string();
+    last_ssid_ = normalizedSsid;
+    last_network_signature_ = networkSignature;
+    last_network_type_ = networkType;
   }
-  if (wifiConnected) {
-    SendEvent("connected", wifiSsid);
+  if (networkType != "none") {
+    SendEvent("connected", normalizedSsid, networkType);
   }
 
   poll_thread_ = std::thread(&NlmMonitor::PollLoop, this);
 }
 
 void NlmMonitor::Stop() {
-  running_ = false;
+  {
+    std::lock_guard lock(poll_wait_mutex_);
+    running_ = false;
+  }
+  poll_wait_cv_.notify_all();
   if (poll_thread_.joinable()) {
-    poll_thread_.join();
+    if (poll_thread_.get_id() == std::this_thread::get_id()) {
+      poll_thread_.detach();
+    } else {
+      poll_thread_.join();
+    }
   }
 }
 
@@ -220,35 +380,210 @@ std::pair<bool, std::string> NlmMonitor::GetWifiStatus() {
   return {connected, ssid};
 }
 
+std::pair<std::string, std::string> NlmMonitor::GetNetworkStatus(
+    bool wifi_connected) {
+  std::vector<ULONG64> buffer;
+  ULONG size = 16 * 1024;
+  PIP_ADAPTER_ADDRESSES adapters = nullptr;
+  ULONG result = ERROR_BUFFER_OVERFLOW;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    buffer.resize((size + sizeof(ULONG64) - 1) / sizeof(ULONG64));
+    adapters = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+    result = GetAdaptersAddresses(
+        AF_UNSPEC,
+        GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
+            GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+        nullptr, adapters, &size);
+    if (result != ERROR_BUFFER_OVERFLOW) break;
+  }
+  if (result != NO_ERROR || adapters == nullptr) {
+    return {"", wifi_connected ? "wifi" : "none"};
+  }
+
+  std::vector<std::string> adapter_lines;
+  std::map<ULONG, AdapterNetworkInfo> adapter_types;
+  bool has_ethernet_address = false;
+  bool has_wifi_address = false;
+  bool has_cellular_address = false;
+
+  for (auto* adapter = adapters; adapter != nullptr;
+       adapter = adapter->Next) {
+    if (adapter->OperStatus != IfOperStatusUp) continue;
+    const bool ethernet = adapter->IfType == IF_TYPE_ETHERNET_CSMACD;
+    const bool wifi = adapter->IfType == IF_TYPE_IEEE80211;
+    const bool cellular = adapter->IfType == IF_TYPE_WWANPP ||
+                          adapter->IfType == IF_TYPE_WWANPP2;
+    if (!ethernet && !wifi && !cellular) continue;
+
+    std::vector<std::string> unicast;
+    for (auto* unicast_entry = adapter->FirstUnicastAddress;
+         unicast_entry != nullptr; unicast_entry = unicast_entry->Next) {
+      if (unicast_entry->Address.lpSockaddr == nullptr) continue;
+      std::ostringstream entry;
+      entry << EncodeSockaddr(unicast_entry->Address.lpSockaddr) << '/'
+            << static_cast<unsigned>(unicast_entry->OnLinkPrefixLength);
+      unicast.push_back(entry.str());
+    }
+    std::sort(unicast.begin(), unicast.end());
+
+    std::vector<std::string> gateways;
+    for (auto* gateway = adapter->FirstGatewayAddress; gateway != nullptr;
+         gateway = gateway->Next) {
+      if (gateway->Address.lpSockaddr == nullptr) continue;
+      gateways.push_back(EncodeSockaddr(gateway->Address.lpSockaddr));
+    }
+    std::sort(gateways.begin(), gateways.end());
+
+    std::ostringstream line;
+    line << "adapter:" << adapter->IfIndex << ':'
+         << (adapter->AdapterName != nullptr ? adapter->AdapterName : "")
+         << ':' << adapter->IfType << ':';
+    for (const auto& address : unicast) line << address << ',';
+    line << ':';
+    for (const auto& gateway : gateways) line << gateway << ',';
+    line << ';';
+    adapter_lines.push_back(line.str());
+
+    const bool has_unicast = !unicast.empty();
+    if (has_unicast) {
+      if (ethernet) has_ethernet_address = true;
+      if (wifi) has_wifi_address = true;
+      if (cellular) has_cellular_address = true;
+    }
+
+    AdapterNetworkInfo info;
+    info.type = ethernet ? "ethernet" : (wifi ? "wifi" : "cellular");
+    info.ipv4_metric = adapter->Ipv4Metric;
+    info.ipv6_metric = adapter->Ipv6Metric;
+    if (has_unicast) adapter_types[adapter->IfIndex] = info;
+  }
+  std::sort(adapter_lines.begin(), adapter_lines.end());
+
+  std::vector<std::string> default_route_lines;
+  const ULONG64 kNoMetric = ~static_cast<ULONG64>(0);
+  ULONG64 best_metric = kNoMetric;
+  ULONG best_route_metric = ~static_cast<ULONG>(0);
+  ULONG best_if_index = ~static_cast<ULONG>(0);
+  std::string selected_type;
+  ULONG64 best_ipv4_metric = kNoMetric;
+  ULONG best_ipv4_route_metric = ~static_cast<ULONG>(0);
+  ULONG best_ipv4_if_index = ~static_cast<ULONG>(0);
+  std::string selected_ipv4_type;
+
+  MIB_IPFORWARD_TABLE2* routes = nullptr;
+  if (GetIpForwardTable2(AF_UNSPEC, &routes) == NO_ERROR &&
+      routes != nullptr) {
+    for (ULONG i = 0; i < routes->NumEntries; ++i) {
+      const auto& route = routes->Table[i];
+      if (route.DestinationPrefix.PrefixLength != 0) continue;
+
+      std::ostringstream line;
+      line << "default:" << route.InterfaceIndex << ':' << route.Metric << ':'
+           << EncodeSockaddrInet(route.NextHop) << ';';
+      default_route_lines.push_back(line.str());
+
+      const auto adapter_it = adapter_types.find(route.InterfaceIndex);
+      if (adapter_it == adapter_types.end()) continue;
+      const bool ipv6 =
+          route.DestinationPrefix.Prefix.si_family == AF_INET6;
+      const ULONG adapter_metric = ipv6 ? adapter_it->second.ipv6_metric
+                                        : adapter_it->second.ipv4_metric;
+      const ULONG64 effective_metric =
+          static_cast<ULONG64>(route.Metric) + adapter_metric;
+      if (effective_metric < best_metric ||
+          (effective_metric == best_metric &&
+           (route.Metric < best_route_metric ||
+            (route.Metric == best_route_metric &&
+             route.InterfaceIndex < best_if_index)))) {
+        best_metric = effective_metric;
+        best_route_metric = route.Metric;
+        best_if_index = route.InterfaceIndex;
+        selected_type = adapter_it->second.type;
+      }
+      // 校园门户走 IPv4，判断实际出口时优先 IPv4 默认路由，避免被
+      // 另一张网卡的 IPv6 默认路由（例如仅热点链路的 IPv6）误判类型。
+      if (!ipv6 &&
+          (effective_metric < best_ipv4_metric ||
+           (effective_metric == best_ipv4_metric &&
+            (route.Metric < best_ipv4_route_metric ||
+             (route.Metric == best_ipv4_route_metric &&
+              route.InterfaceIndex < best_ipv4_if_index))))) {
+        best_ipv4_metric = effective_metric;
+        best_ipv4_route_metric = route.Metric;
+        best_ipv4_if_index = route.InterfaceIndex;
+        selected_ipv4_type = adapter_it->second.type;
+      }
+    }
+    FreeMibTable(routes);
+  }
+  std::sort(default_route_lines.begin(), default_route_lines.end());
+
+  std::ostringstream signature;
+  for (const auto& line : adapter_lines) signature << line;
+  for (const auto& line : default_route_lines) signature << line;
+
+  std::string network_type =
+      selected_ipv4_type.empty() ? selected_type : selected_ipv4_type;
+  if (network_type.empty()) {
+    if (wifi_connected) {
+      network_type = "wifi";
+    } else if (has_ethernet_address) {
+      network_type = "ethernet";
+    } else if (has_wifi_address) {
+      network_type = "wifi";
+    } else if (has_cellular_address) {
+      network_type = "cellular";
+    } else {
+      network_type = "none";
+    }
+  }
+  return {signature.str(), network_type};
+}
+
 // ---------------------------------------------------------------------------
 // Background polling loop.
 // ---------------------------------------------------------------------------
 
 void NlmMonitor::PollLoop() {
   int fast_polls_left = 0;
-  while (running_) {
-    Sleep(fast_polls_left > 0 ? kPollFastMs : kPollSlowMs);
-    if (!running_) break;
+  while (running_.load()) {
+    {
+      std::unique_lock lock(poll_wait_mutex_);
+      const auto wait_time = std::chrono::milliseconds(
+          fast_polls_left > 0 ? kPollFastMs : kPollSlowMs);
+      if (poll_wait_cv_.wait_for(
+              lock, wait_time, [this] { return !running_.load(); })) {
+        break;
+      }
+    }
+    if (!running_.load()) break;
 
     auto [wifiConnected, wifiSsid] = GetWifiStatus();
+    auto [networkSignature, networkType] = GetNetworkStatus(wifiConnected);
+    const std::string normalizedSsid =
+        wifiConnected ? NormalizeSsid(wifiSsid) : std::string();
 
     bool connected_changed = false;
     bool ssid_changed = false;
+    bool network_changed = false;
     {
       std::lock_guard lock(mutex_);
       connected_changed = wifiConnected != last_connected_;
-      // 同一 WiFi 内漫游切换 AP 时 SSID 不变，只有真正换网才触发。
-      ssid_changed = wifiConnected && wifiSsid != last_ssid_;
+      ssid_changed = wifiConnected && normalizedSsid != last_ssid_;
+      network_changed = networkSignature != last_network_signature_ ||
+                        networkType != last_network_type_;
       last_connected_ = wifiConnected;
-      last_ssid_ = wifiConnected ? wifiSsid : std::string();
+      last_ssid_ = normalizedSsid;
+      last_network_signature_ = networkSignature;
+      last_network_type_ = networkType;
     }
 
-    if (connected_changed || ssid_changed) {
+    if (connected_changed || ssid_changed || network_changed) {
       fast_polls_left = kFastPollsAfterChange;
-      if (wifiConnected) {
-        SendEvent("connected", wifiSsid);
+      if (networkType != "none") {
+        SendEvent("connected", normalizedSsid, networkType);
       } else {
-        SendEvent("disconnected", "");
+        SendEvent("disconnected", "", networkType);
       }
     } else if (fast_polls_left > 0) {
       --fast_polls_left;
@@ -257,29 +592,27 @@ void NlmMonitor::PollLoop() {
 }
 
 // ---------------------------------------------------------------------------
-// Send event to Dart.
+// Send event to Dart (thread-safe queue -> platform UI thread).
 // ---------------------------------------------------------------------------
 
+void NlmMonitor::QueueEvent(const std::string& event_type,
+                            const std::string& ssid,
+                            const std::string& type) {
+  HWND window = nullptr;
+  {
+    std::lock_guard lock(mutex_);
+    queued_events_.push_back(QueuedEvent{event_type, ssid, type});
+    window = dispatch_window_;
+  }
+  if (window != nullptr) {
+    ::PostMessageW(window, kDispatchMessage, 0, 0);
+  }
+}
+
 void NlmMonitor::SendEvent(const std::string& event_type,
-                            const std::string& ssid) {
-  std::lock_guard lock(mutex_);
-  if (!event_sink_) return;
-
-  // type 与 Android 侧（MainActivity）保持同一套取值。
-  // NLM 只轮询 WLAN：connected 必然来自 WiFi；disconnected/wake/suspend 归 none，
-  // 避免把「网卡掉了」误当成「还连着 WiFi」。
-  const bool is_wifi = event_type == "connected";
-  const char* type = is_wifi ? "wifi" : "none";
-
-  flutter::EncodableMap map;
-  map[flutter::EncodableValue("event")] =
-      flutter::EncodableValue(event_type);
-  map[flutter::EncodableValue("ssid")] =
-      flutter::EncodableValue(ssid);
-  map[flutter::EncodableValue("type")] =
-      flutter::EncodableValue(std::string(type));
-
-  event_sink_->Success(flutter::EncodableValue(map));
+                           const std::string& ssid,
+                           const std::string& type) {
+  QueueEvent(event_type, ssid, type);
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +621,7 @@ void NlmMonitor::SendEvent(const std::string& event_type,
 
 std::string NlmMonitor::GetCurrentSsid() {
   auto [wifiConnected, wifiSsid] = GetWifiStatus();
-  return wifiConnected ? wifiSsid : "";
+  return wifiConnected ? NormalizeSsid(wifiSsid) : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -296,27 +629,9 @@ std::string NlmMonitor::GetCurrentSsid() {
 // ---------------------------------------------------------------------------
 
 void NlmMonitor::SendWakeEvent() {
-  std::lock_guard lock(mutex_);
-  if (!event_sink_) return;
-
-  flutter::EncodableMap map;
-  map[flutter::EncodableValue("event")] =
-      flutter::EncodableValue("wake");
-  map[flutter::EncodableValue("ssid")] =
-      flutter::EncodableValue("");
-
-  event_sink_->Success(flutter::EncodableValue(map));
+  QueueEvent("wake", "", "unknown");
 }
 
 void NlmMonitor::SendSuspendEvent() {
-  std::lock_guard lock(mutex_);
-  if (!event_sink_) return;
-
-  flutter::EncodableMap map;
-  map[flutter::EncodableValue("event")] =
-      flutter::EncodableValue("suspend");
-  map[flutter::EncodableValue("ssid")] =
-      flutter::EncodableValue("");
-
-  event_sink_->Success(flutter::EncodableValue(map));
+  QueueEvent("suspend", "", "unknown");
 }

@@ -65,27 +65,14 @@ class _EcjtuAuthAppState extends State<EcjtuAuthApp> {
     logStore.init().then((_) {
       service.loadSettings().then((_) {
         service.log('应用启动（日志文件: ${logStore.filePath ?? '不可用'}）');
-        _autoConnectOnStartup();
-        if (service.settings.autoRetry) {
-          service.startAutoRetry();
-        }
+        service.requestNetworkCheck('startup');
       });
     });
-    widget.desktop.initTray(onConnect: () => service.connectNow(source: 'tray'));
-  }
-
-  Future<void> _autoConnectOnStartup() async {
-    // 检测 WiFi 名称，匹配校园网则直接登录
-    final cleanSsid = await service.probeSsid() ?? '';
-    if (cleanSsid.contains(service.settings.ssidCampus) ||
-        cleanSsid.contains(service.settings.ssidFree)) {
-      service.log('检测到校园 WiFi: $cleanSsid，尝试连接');
-      service.connectNow(source: 'startup');
-    } else if (cleanSsid.isEmpty) {
-      // 无 SSID → 可能是有线连接，尝试 portal 检测
-      service.log('未检测到校园 WiFi，尝试连接');
-      service.connectNow(source: 'startup');
-    }
+    widget.desktop.onWindowForeground = () =>
+        service.requestNetworkCheck('foreground');
+    widget.desktop.initTray(
+      onConnect: () => service.connectNow(source: 'tray'),
+    );
   }
 
   @override

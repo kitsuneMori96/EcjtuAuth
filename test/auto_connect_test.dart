@@ -51,6 +51,22 @@ class _FakeEportal extends EportalClient {
   }
 }
 
+class _ControlledEportal extends _FakeEportal {
+  _ControlledEportal(super.responses);
+
+  final firstFetchStarted = Completer<void>();
+  Completer<void>? firstFetchGate;
+
+  @override
+  Future<String> fetchPortalPage() async {
+    if (fetchCount == 0) {
+      if (!firstFetchStarted.isCompleted) firstFetchStarted.complete();
+      if (firstFetchGate != null) await firstFetchGate!.future;
+    }
+    return super.fetchPortalPage();
+  }
+}
+
 class _FakeNlm extends NlmService {
   _FakeNlm([this.network]) : super(supportedPlatform: true);
 
@@ -69,9 +85,7 @@ class _FakeNlm extends NlmService {
     String event, [
     String ssid = '',
     NetworkType type = NetworkType.unknown,
-  ]) => _controller.add(
-    NlmNetworkEvent(event: event, ssid: ssid, type: type),
-  );
+  ]) => _controller.add(NlmNetworkEvent(event: event, ssid: ssid, type: type));
 }
 
 class _FakeCredentials extends CredentialStore {
@@ -291,12 +305,10 @@ void main() {
       );
 
       nlm.emit('disconnected');
-      await Future.delayed(Duration.zero);
-      await pumpEventQueue();
+      await _waitUntil(() => eportal.fetchCount > 0);
 
       // 断开 WiFi 仍可能走以太网，不能直接落到「未连接校园网」
       expect(service.state, isNot(NetState.noCampusWifi));
-      expect(eportal.fetchCount, greaterThan(0));
     });
 
     test('网络事件带回的 SSID 立即可读', () async {
@@ -335,10 +347,7 @@ void main() {
       service.startAutoRetry();
       await Future.delayed(const Duration(milliseconds: 300));
 
-      expect(
-        service.logLines.any((line) => line.contains('已停止自动重试')),
-        isTrue,
-      );
+      expect(service.logLines.any((line) => line.contains('已停止自动重试')), isTrue);
       expect(
         service.logLines.any((line) => line.contains('后重试')),
         isFalse,
@@ -398,6 +407,210 @@ void main() {
       service.dispose();
     });
 
+    test('重新检查不沿用旧网络的在线状态', () async {
+      final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+      final service = await _makeService(
+        eportal: eportal,
+        settings: const AppSettings(offlinePageLength: 100),
+      );
+
+      await service.connectNow();
+      expect(service.state, NetState.online);
+      eportal.fetchCount = 0;
+      eportal.responses = ['x' * 100, 'x' * 120];
+
+      final outcome = await service.checkAndConnect(source: 'foreground');
+
+      expect(outcome, ConnectOutcome.success);
+      expect(eportal.loginCount, 2);
+      expect(service.state, NetState.online);
+      service.dispose();
+    });
+
+    test('热点仍连接但以太网为出口时按有线继续检查', () async {
+      final nlm = _FakeNlm(
+        const CurrentNetwork(
+          type: NetworkType.ethernet,
+          ssid: 'PhoneHotspot',
+          ssidVisible: true,
+        ),
+      );
+      final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+      final service = await _makeService(
+        eportal: eportal,
+        nlmService: nlm,
+        settings: const AppSettings(offlinePageLength: 100),
+      );
+
+      final outcome = await service.checkAndConnect(source: 'event');
+
+      expect(outcome, ConnectOutcome.success);
+      expect(eportal.loginCount, 1);
+      expect(service.state, NetState.online);
+      service.dispose();
+    });
+
+    test('热点连接期间出口变为以太网的事件仍发起检查', () {
+      fakeAsync((async) {
+        final nlm = _FakeNlm(
+          const CurrentNetwork(
+            type: NetworkType.ethernet,
+            ssid: 'PhoneHotspot',
+            ssidVisible: true,
+          ),
+        );
+        final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+        final service = _makeServiceSync(
+          async,
+          eportal: eportal,
+          nlmService: nlm,
+          settings: const AppSettings(offlinePageLength: 100),
+        );
+
+        nlm.emit('connected', 'PhoneHotspot', NetworkType.ethernet);
+        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 700));
+        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 400));
+        async.flushMicrotasks();
+
+        expect(eportal.loginCount, 1);
+        expect(service.state, NetState.online);
+        service.dispose();
+      });
+    });
+
+    test('自动重试关闭时事件只单次检查，重复前台不绕过失败保护', () {
+      fakeAsync((async) {
+        final eportal = _FakeEportal([_timeout]);
+        final service = _makeServiceSync(
+          async,
+          eportal: eportal,
+          settings: const AppSettings(
+            offlinePageLength: 100,
+            autoRetry: false,
+            baseRetryDelaySec: 10,
+            maxRetryDelaySec: 60,
+          ),
+        );
+
+        service.requestNetworkCheck('event', networkChanged: true);
+        async.elapse(const Duration(milliseconds: 700));
+        async.flushMicrotasks();
+        expect(eportal.fetchCount, 1, reason: '关闭自动重试时事件仍触发单次检查');
+        async.elapse(const Duration(minutes: 5));
+        expect(eportal.fetchCount, 1, reason: '关闭自动重试时不续约');
+        expect(service.logLines.any((line) => line.contains('后重试')), isFalse);
+
+        for (var i = 0; i < 4; i++) {
+          service.requestNetworkCheck('foreground');
+          async.elapse(const Duration(milliseconds: 700));
+          async.flushMicrotasks();
+        }
+        expect(eportal.fetchCount, 5);
+
+        service.requestNetworkCheck('foreground');
+        async.elapse(const Duration(milliseconds: 700));
+        async.flushMicrotasks();
+        expect(
+          service.logLines.any((line) => line.contains('处于失败保护中')),
+          isTrue,
+        );
+        expect(
+          eportal.fetchCount,
+          5,
+          reason: '前台聚焦不能绕过认证服务器失败上限',
+        );
+        service.dispose();
+      });
+    });
+
+    test('前台检查触发重新认证', () async {
+      final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
+      final service = await _makeService(
+        eportal: eportal,
+        settings: const AppSettings(offlinePageLength: 100),
+      );
+      await service.connectNow();
+      expect(service.state, NetState.online);
+
+      eportal.fetchCount = 0;
+      eportal.responses = ['x' * 100, 'x' * 120];
+      service.requestNetworkCheck('foreground');
+      expect(eportal.fetchCount, 0, reason: '短暂去抖合并密集事件');
+
+      await _waitUntil(() => eportal.loginCount == 2);
+      await _waitUntil(() => service.state == NetState.online);
+      expect(
+        service.logLines.any((line) => line.contains('来源: foreground')),
+        isTrue,
+      );
+      service.dispose();
+    });
+
+    test('换网时旧请求不提交凭据，完成后补查新网络', () async {
+      final eportal = _ControlledEportal(['x' * 100, 'x' * 100, 'x' * 120]);
+      final gate = Completer<void>();
+      eportal.firstFetchGate = gate;
+      final nlm = _FakeNlm(
+        const CurrentNetwork(
+          type: NetworkType.wifi,
+          ssid: 'ECJTU-Stu',
+          ssidVisible: true,
+        ),
+      );
+      final service = await _makeService(
+        eportal: eportal,
+        nlmService: nlm,
+        settings: const AppSettings(offlinePageLength: 100),
+      );
+
+      final first = service.checkAndConnect(source: 'before-network');
+      await eportal.firstFetchStarted.future.timeout(
+        const Duration(seconds: 3),
+      );
+      nlm.emit('connected', 'ECJTU-Stu', NetworkType.wifi);
+      await pumpEventQueue();
+      gate.complete();
+
+      expect(await first, ConnectOutcome.portalUnreachable);
+      expect(eportal.loginCount, 0, reason: '旧网络请求不能提交凭据');
+      await _waitUntil(() => eportal.loginCount == 1);
+      await _waitUntil(() => service.state == NetState.online);
+      expect(service.logLines.any((line) => line.contains('跳过旧网络登录')), isTrue);
+      service.dispose();
+    });
+
+    test('非校园 SSID 自动检查后不排重试', () async {
+      final nlm = _FakeNlm(
+        const CurrentNetwork(
+          type: NetworkType.wifi,
+          ssid: 'HomeWifi',
+          ssidVisible: true,
+        ),
+      );
+      final eportal = _FakeEportal(['x' * 100]);
+      final service = await _makeService(
+        eportal: eportal,
+        nlmService: nlm,
+        settings: const AppSettings(
+          offlinePageLength: 100,
+          baseRetryDelaySec: 0,
+          maxRetryDelaySec: 0,
+        ),
+      );
+
+      service.requestNetworkCheck('event', networkChanged: true);
+      await _waitUntil(
+        () => service.logLines.any((line) => line.contains('来源: event')),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      expect(eportal.fetchCount, 0);
+      expect(service.logLines.any((line) => line.contains('后重试')), isFalse);
+      service.dispose();
+    });
+
     test('connected 事件类型误报 none：仍发起认证', () async {
       final eportal = _FakeEportal(['x' * 100, 'x' * 120]);
       final nlm = _FakeNlm();
@@ -433,12 +646,17 @@ void main() {
       );
 
       await service.connectNow(source: 'manual');
-      expect(service.logLines.any((line) => line.contains('来源: manual')), isTrue);
+      expect(
+        service.logLines.any((line) => line.contains('来源: manual')),
+        isTrue,
+      );
 
       nlm.emit('connected', 'ECJTU-Stu');
-      await pumpEventQueue();
+      await _waitUntil(
+        () => service.logLines.any((line) => line.contains('来源: event')),
+      );
       expect(
-        service.logLines.any((line) => line.contains('event')),
+        service.logLines.any((line) => line.contains('来源: event')),
         isTrue,
         reason: '锁屏期间的检查要能说清是谁触发的',
       );
@@ -541,7 +759,10 @@ void main() {
         service.logLines.any((line) => line.contains('连续认证失败 3 次')),
         isTrue,
       );
-      expect(service.logLines.any((line) => line.contains('来源: retry')), isTrue);
+      expect(
+        service.logLines.any((line) => line.contains('来源: retry')),
+        isTrue,
+      );
       final fetchesAtStop = eportal.fetchCount;
       await Future.delayed(const Duration(milliseconds: 300));
       expect(eportal.fetchCount, fetchesAtStop);
@@ -771,10 +992,7 @@ void main() {
           greaterThan(0),
           reason: '唤醒后即使探测到 none 也必须请求 portal',
         );
-        expect(
-          service.logLines.any((line) => line.contains('不发起认证')),
-          isFalse,
-        );
+        expect(service.logLines.any((line) => line.contains('不发起认证')), isFalse);
 
         async.elapse(const Duration(milliseconds: 400));
         expect(service.state, NetState.online);
@@ -796,10 +1014,7 @@ void main() {
         nlm.emit('wake', '', NetworkType.wifi);
         async.flushMicrotasks();
 
-        expect(
-          service.logLines.where((line) => line.contains('去抖')).length,
-          1,
-        );
+        expect(service.logLines.where((line) => line.contains('去抖')).length, 1);
         service.dispose();
       });
     });
@@ -830,7 +1045,8 @@ void main() {
 
         nlm.emit('connected', 'ECJTU-New', NetworkType.wifi);
         async.flushMicrotasks();
-        expect(eportal.fetchCount, 4, reason: '换网后立即检查一次');
+        async.elapse(const Duration(milliseconds: 700));
+        expect(eportal.fetchCount, 4, reason: '合并网络事件后立即检查一次');
         expect(
           service.logLines.any((line) => line.contains('type=wifi')),
           isTrue,

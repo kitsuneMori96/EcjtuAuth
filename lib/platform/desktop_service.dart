@@ -26,6 +26,7 @@ class DesktopService with WindowListener {
 
   void Function()? onTrayConnect;
   void Function()? onTrayShowWindow;
+  void Function()? onWindowForeground;
 
   bool get isDesktop =>
       Platform.isWindows || Platform.isMacOS || Platform.isLinux;
@@ -52,6 +53,12 @@ class DesktopService with WindowListener {
   Future<void> showMainWindow() async {
     await windowManager.show();
     await windowManager.focus();
+    onWindowForeground?.call();
+  }
+
+  @override
+  void onWindowFocus() {
+    onWindowForeground?.call();
   }
 
   /// 解析托盘图标路径。
@@ -74,9 +81,7 @@ class DesktopService with WindowListener {
     return null;
   }
 
-  Future<void> initTray({
-    required void Function() onConnect,
-  }) async {
+  Future<void> initTray({required void Function() onConnect}) async {
     if (!Platform.isWindows) return;
     onTrayConnect = onConnect;
     onTrayShowWindow = showMainWindow;
@@ -91,10 +96,13 @@ class DesktopService with WindowListener {
           MenuItemLabel(label: '打开主界面', onClicked: (_) => showMainWindow()),
           MenuItemLabel(label: '立即连接', onClicked: (_) => onConnect()),
           MenuSeparator(),
-          MenuItemLabel(label: '退出', onClicked: (_) async {
-            await _tray.destroy();
-            await windowManager.destroy();
-          }),
+          MenuItemLabel(
+            label: '退出',
+            onClicked: (_) async {
+              await _tray.destroy();
+              await windowManager.destroy();
+            },
+          ),
         ]);
       await _tray.setContextMenu(menu);
       await _tray.setToolTip('EcjtuAuth');

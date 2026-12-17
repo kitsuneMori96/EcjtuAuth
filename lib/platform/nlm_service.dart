@@ -15,12 +15,12 @@ enum NetworkType {
   unknown;
 
   static NetworkType parse(Object? raw) => switch (raw) {
-        'wifi' => NetworkType.wifi,
-        'cellular' => NetworkType.cellular,
-        'ethernet' => NetworkType.ethernet,
-        'none' => NetworkType.none,
-        _ => NetworkType.unknown,
-      };
+    'wifi' => NetworkType.wifi,
+    'cellular' => NetworkType.cellular,
+    'ethernet' => NetworkType.ethernet,
+    'none' => NetworkType.none,
+    _ => NetworkType.unknown,
+  };
 
   bool get isWifi => this == NetworkType.wifi;
 
@@ -73,7 +73,7 @@ class CurrentNetwork {
 /// 网络状态变化的统一入口。
 ///
 /// 两端共用同一套平台通道，Dart 侧无需区分平台：
-/// - Windows：`windows/runner/nlm_monitor.cpp` 的 `netsh` 轮询（自适应 8s/2s）；
+/// - Windows：`windows/runner/nlm_monitor.cpp` 轮询 WLAN 与 IP Helper 接口/默认路由（自适应 8s/2s）；
 /// - Android：`MainActivity` 的 `ConnectivityManager.registerDefaultNetworkCallback`
 ///   （原生 API，无第三方依赖）。
 ///
@@ -82,7 +82,8 @@ class CurrentNetwork {
 /// SSID 拿不到时为空串。其余平台（Linux/macOS/Web）为安全空实现。
 class NlmService {
   /// [supportedPlatform] 仅用于测试注入，生产代码不要传。
-  NlmService({bool? supportedPlatform}) : _supportedOverride = supportedPlatform;
+  NlmService({bool? supportedPlatform})
+    : _supportedOverride = supportedPlatform;
 
   static const _eventChannel = EventChannel('ecjtu_auth/network_events');
   static const _methodChannel = MethodChannel('ecjtu_auth/network_methods');
@@ -104,22 +105,25 @@ class NlmService {
     // 每次调用都会新增一个回调，重复订阅会成倍放大事件）。
     if (_subscription != null) return;
 
-    _subscription = _eventChannel.receiveBroadcastStream().map((event) {
-      return Map<dynamic, dynamic>.from(event as Map);
-    }).listen(
-      (data) {
-        final event = NlmNetworkEvent(
-          event: data['event'] as String? ?? 'unknown',
-          ssid: data['ssid'] as String? ?? '',
-          type: NetworkType.parse(data['type']),
+    _subscription = _eventChannel
+        .receiveBroadcastStream()
+        .map((event) {
+          return Map<dynamic, dynamic>.from(event as Map);
+        })
+        .listen(
+          (data) {
+            final event = NlmNetworkEvent(
+              event: data['event'] as String? ?? 'unknown',
+              ssid: data['ssid'] as String? ?? '',
+              type: NetworkType.parse(data['type']),
+            );
+            _controller.add(event);
+          },
+          onError: (Object error) {
+            // 原生侧不可用（通道未注册、权限缺失）时静默忽略：
+            // 网络变化监听只是优化项，不能让异常影响认证主流程。
+          },
         );
-        _controller.add(event);
-      },
-      onError: (Object error) {
-        // 原生侧不可用（通道未注册、权限缺失）时静默忽略：
-        // 网络变化监听只是优化项，不能让异常影响认证主流程。
-      },
-    );
   }
 
   /// 查询当前网络快照。
@@ -129,7 +133,9 @@ class NlmService {
   Future<CurrentNetwork?> currentNetwork() async {
     if (!isSupported) return null;
     try {
-      final result = await _methodChannel.invokeMethod<Map>('getCurrentNetwork');
+      final result = await _methodChannel.invokeMethod<Map>(
+        'getCurrentNetwork',
+      );
       if (result == null) return null;
       final ssid = result['ssid'] as String? ?? '';
       return CurrentNetwork(

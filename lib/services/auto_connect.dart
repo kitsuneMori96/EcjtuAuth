@@ -57,18 +57,29 @@ class AutoConnectService extends ChangeNotifier {
   final List<String> logLines = [];
 
   Timer? _retryTimer;
+  Timer? _networkCheckTimer;
+  bool _networkCheckPending = false;
+  int _networkGeneration = 0;
+  int _networkRevision = 0;
   int _attempt = 0;
   int _authFailStreak = 0;
   int _transportRetries = 0;
   bool _refreshing = false;
   bool _disposed = false;
+  bool _initialized = false;
+  String? _deferredCheckSource;
+  bool _deferredNetworkChanged = false;
+  String? _pendingCheckSource;
   DateTime? _lastWakeAt;
 
   Future<ConnectOutcome>? _inFlight;
   Future<int?>? _baselineFetch;
 
   String? _lastIp;
+  int? _lastIpGeneration;
   String? _lastSsid;
+  NetworkType? _lastNetworkType;
+  int? _onlineGeneration;
 
   static const _overallTimeout = Duration(seconds: 20);
 
@@ -83,12 +94,33 @@ class AutoConnectService extends ChangeNotifier {
   @visibleForTesting
   int get authFailStreak => _authFailStreak;
 
+  /// 每次原生网络事件递增；界面据此重新获取实际网络快照（含空 SSID / 有线）。
+  int get networkRevision => _networkRevision;
+
   Future<void> loadSettings() async {
     _settingsLoaded = await settingsStore.load();
     _applyConfig();
     _checker.offlinePageLength = _settingsLoaded.offlinePageLength;
     _seedLogsFromDisk();
     _notify();
+    _initialized = true;
+    final deferred = _deferredCheckSource;
+    final deferredNetworkChanged = _deferredNetworkChanged;
+    _deferredCheckSource = null;
+    _deferredNetworkChanged = false;
+    if (deferred != null && !_disposed) {
+      if (_inFlight != null) {
+        _networkCheckPending = true;
+        _pendingCheckSource = deferred;
+      } else {
+        _scheduleNetworkCheck(
+          deferred,
+          const Duration(milliseconds: 700),
+          networkChange: deferredNetworkChanged,
+          queueIfBusy: deferredNetworkChanged,
+        );
+      }
+    }
   }
 
   /// 把上次运行留下的日志接回内存列表（[logLines] 是倒序）。
@@ -165,14 +197,74 @@ class AutoConnectService extends ChangeNotifier {
 
   // ─── 统一登录逻辑 ───────────────────────────────────
 
+  bool _wifiLike(NetworkType? type) =>
+      type == null || type == NetworkType.wifi || type == NetworkType.unknown;
+
+  bool _isStale(int generation) => generation != _networkGeneration;
+
+  ConnectOutcome _discardStale(int generation) {
+    log('检查期间网络已变化，跳过旧网络登录');
+    return ConnectOutcome.portalUnreachable;
+  }
+
+  String? _ipForGeneration(int generation) =>
+      _lastIpGeneration == generation ? _lastIp : null;
+
+  void _setLastIp(String ip, int generation) {
+    if (_isStale(generation)) return;
+    _lastIp = ip;
+    _lastIpGeneration = generation;
+  }
+
+  void _applySnapshot(CurrentNetwork? network, String ssid, int generation) {
+    if (_isStale(generation)) return;
+    var changed = false;
+    if (network != null && network.type != _lastNetworkType) {
+      _lastNetworkType = network.type;
+      changed = true;
+    }
+    if (_lastSsid != ssid) {
+      _lastSsid = ssid;
+      changed = true;
+    }
+    if (changed) _networkRevision++;
+  }
+
+  bool get _failureProtected =>
+      _authFailStreak >= _policy.maxAuthFailures ||
+      _transportRetries >= _policy.maxTransportRetries;
+
+  void _recordSuccess() {
+    _attempt = 0;
+    _authFailStreak = 0;
+    _transportRetries = 0;
+  }
+
+  bool _effectiveOnCampus(String ssid) {
+    // 有线 / none / 蜂窝没有可信的 WiFi SSID；热点仍连着时不能拿热点 SSID
+    // 覆盖实际出口链路（例如插上网线后出口已是有线）。
+    if (!_wifiLike(_lastNetworkType)) return true;
+    return _isCampusSsid(ssid);
+  }
+
   Future<ConnectOutcome> _doLogin(
     Stopwatch totalSw, {
     bool force = false,
+    required int networkGeneration,
+    CurrentNetwork? knownNetwork,
+    String? knownSsid,
   }) async {
+    final network = knownSsid != null ? knownNetwork : await probeNetwork();
+    if (_isStale(networkGeneration)) return _discardStale(networkGeneration);
+    final ssid = knownSsid ?? await _readSsid();
+    if (_isStale(networkGeneration)) return _discardStale(networkGeneration);
+    _applySnapshot(network, ssid, networkGeneration);
+
     final account = await _credentials.read();
+    if (_isStale(networkGeneration)) return _discardStale(networkGeneration);
     if (account == null || !account.isValid) {
       // 账号缺失不是认证失败：重试再多次也没用，只会刷出误导性的「请检查账号信息」。
-      final onCampus = _isCampusSsid(await _readSsid());
+      final onCampus = _effectiveOnCampus(ssid);
       log('未配置账号，无法认证');
       _updateStatus(
         onCampus ? NetState.campusBlocked : NetState.noCampusWifi,
@@ -185,17 +277,14 @@ class AutoConnectService extends ChangeNotifier {
     // none 不可信：连上校园 WiFi 但未认证时，系统报告的连通性本来就是 None，
     // 拿它当「没网」跳过会死循环（不认证 → 没外网 → 报 none → 不认证）。
     // unknown 是老原生包/通道异常，ethernet 是有线校园网，同样走原流程。
-    if (!force) {
-      final network = await probeNetwork();
-      if (network != null && network.type == NetworkType.cellular) {
-        log('网络类型 ${network.type.name}，不发起认证');
-        _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
-        return ConnectOutcome.notOnCampus;
-      }
+    if (!force && network != null && network.type == NetworkType.cellular) {
+      log('网络类型 ${network.type.name}，不发起认证');
+      _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
+      return ConnectOutcome.notOnCampus;
     }
 
-    final ssid = await _readSsid();
-    final onCampus = _isCampusSsid(ssid);
+    final wifiLike = _wifiLike(_lastNetworkType);
+    final onCampus = _effectiveOnCampus(ssid);
     _checker.offlinePageLength = _settingsLoaded.offlinePageLength;
 
     // 1. 获取 portal 页面（提取 IP + 判断状态）
@@ -204,40 +293,54 @@ class AutoConnectService extends ChangeNotifier {
     PortalException? fetchError;
     try {
       portalBody = await _eportal.fetchPortalPage();
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       final ip = _eportal.extractIp(portalBody);
-      if (ip != null && ip.isNotEmpty) _lastIp = ip;
+      if (ip != null && ip.isNotEmpty) {
+        _setLastIp(ip, networkGeneration);
+      }
       log(
         '${portalSw.elapsedMilliseconds}ms | portal 获取成功 '
-        '(${portalBody.length} chars, ip=${_lastIp ?? '未知'})',
+        '(${portalBody.length} chars, ip=${_ipForGeneration(networkGeneration) ?? '未知'})',
       );
     } on PortalException catch (e) {
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       fetchError = e;
       log(
         '${portalSw.elapsedMilliseconds}ms | portal 不可达: '
         '${e.failure.label} (${e.message})',
       );
     } catch (e) {
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       fetchError = PortalException(PortalFailure.unknown, '$e');
       log('${portalSw.elapsedMilliseconds}ms | portal 异常: $e');
     }
 
     if (fetchError != null) {
+      final cachedIp = _ipForGeneration(networkGeneration);
       _updateStatus(
         onCampus ? NetState.campusBlocked : NetState.noCampusWifi,
         detail: '${fetchError.failure.label}｜${fetchError.failure.hint}',
       );
       if (!onCampus) return ConnectOutcome.notOnCampus;
-      if (_lastIp == null) {
+      if (cachedIp == null) {
         log('没有可用的校园网 IP，无法尝试登录');
         return ConnectOutcome.portalUnreachable;
       }
-      log('portal 不可达，使用上次 IP ${_lastIp!} 尝试登录');
+      log('portal 不可达，使用上次 IP $cachedIp 尝试登录');
     } else {
       final body = portalBody!;
       final baseline = await _ensureBaseline();
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       if (baseline != null && body.length != baseline) {
-        _attempt = 0;
-        _authFailStreak = 0;
+        _recordSuccess();
         _updateStatus(NetState.online);
         log('已在线（页面长度 ${body.length} ≠ 基准 $baseline），跳过登录');
         return ConnectOutcome.alreadyOnline;
@@ -247,15 +350,20 @@ class AutoConnectService extends ChangeNotifier {
       }
     }
 
+    // 网络已切换时，当前 portal 响应属于旧链路，不提交凭据。
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
+
     // 2. 登录
-    final ip = _lastIp;
+    final ip = _ipForGeneration(networkGeneration);
     if (ip == null) {
       log('无法解析本机 IP');
       return ConnectOutcome.authFailed;
     }
 
     final loginSw = Stopwatch()..start();
-    final freeAccess = _isFreeSsid(ssid);
+    final freeAccess = wifiLike && _isFreeSsid(ssid);
     try {
       final (_, detail) = await _eportal.postLogin(
         ip: ip,
@@ -264,8 +372,14 @@ class AutoConnectService extends ChangeNotifier {
         operator: account.operator,
         freeAccess: freeAccess,
       );
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       log('${loginSw.elapsedMilliseconds}ms | POST 登录 → $detail');
     } on PortalException catch (e) {
+      if (_isStale(networkGeneration)) {
+        return _discardStale(networkGeneration);
+      }
       log(
         '${loginSw.elapsedMilliseconds}ms | POST 登录失败: '
         '${e.failure.label} (${e.message})',
@@ -279,36 +393,52 @@ class AutoConnectService extends ChangeNotifier {
 
     // 3. 等待服务器生效后复验
     await Future.delayed(const Duration(milliseconds: 300));
-    return _verify(totalSw);
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
+    return _verify(totalSw, networkGeneration: networkGeneration);
   }
 
-  Future<ConnectOutcome> _verify(Stopwatch totalSw) async {
+  Future<ConnectOutcome> _verify(
+    Stopwatch totalSw, {
+    required int networkGeneration,
+  }) async {
     // 认证后网络通常可用，再尝试补一次基准
     await _ensureBaseline();
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
     _checker.offlinePageLength = _settingsLoaded.offlinePageLength;
 
     final probeSw = Stopwatch()..start();
     var result = await _safeCheck();
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
     log('${probeSw.elapsedMilliseconds}ms | 验证 → ${_describe(result)}');
     _applyCheck(result);
 
     if (result.state == NetState.online) {
-      _attempt = 0;
-      _authFailStreak = 0;
+      _recordSuccess();
       log('认证成功 (总耗时 ${totalSw.elapsedMilliseconds}ms)');
       return ConnectOutcome.success;
     }
 
     await Future.delayed(const Duration(milliseconds: 500));
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
     probeSw.reset();
     probeSw.start();
     result = await _safeCheck();
+    if (_isStale(networkGeneration)) {
+      return _discardStale(networkGeneration);
+    }
     log('${probeSw.elapsedMilliseconds}ms | 二次验证 → ${_describe(result)}');
     _applyCheck(result);
 
     if (result.state == NetState.online) {
-      _attempt = 0;
-      _authFailStreak = 0;
+      _recordSuccess();
       log('认证成功·延迟生效 (总耗时 ${totalSw.elapsedMilliseconds}ms)');
       return ConnectOutcome.success;
     }
@@ -325,9 +455,45 @@ class AutoConnectService extends ChangeNotifier {
   Future<ConnectOutcome> connectNow({String source = 'manual'}) =>
       _single(source, () => _connect(source));
 
+  /// 对当前网络重新检查；不复用上一网络的在线状态。
+  Future<ConnectOutcome> checkAndConnect({String source = 'auto'}) =>
+      _single(source, () async {
+        final generation = _networkGeneration;
+        final network = await probeNetwork();
+        if (_isStale(generation)) return _discardStale(generation);
+        final ssid = network != null
+            ? network.ssid.trim().replaceAll('"', '')
+            : await _readSsid();
+        if (_isStale(generation)) return _discardStale(generation);
+        _applySnapshot(network, ssid, generation);
+        final cellular = network?.type == NetworkType.cellular;
+        final filteredBySsid =
+            _wifiLike(network?.type) && ssid.isNotEmpty && !_isCampusSsid(ssid);
+        if (cellular || filteredBySsid) {
+          _updateStatus(
+            NetState.noCampusWifi,
+            detail: cellular ? '当前为移动数据，未连接校园网' : '当前网络不是校园网',
+          );
+          log(
+            '网络复查：${cellular ? '当前为蜂窝网络' : '未检测到校园网'}，'
+            '跳过凭据提交（来源: $source）',
+          );
+          return ConnectOutcome.notOnCampus;
+        }
+        return _connect(
+          source,
+          networkGeneration: generation,
+          knownNetwork: network,
+          knownSsid: ssid,
+        );
+      });
+
   /// 完整「检测→认证→复验」流程；已在线时直接返回。
+  /// 在线短路必须绑定同一网络代次，换网后旧的 online 不算数。
   Future<ConnectOutcome> connectOnce({String source = 'auto'}) {
-    if (_inFlight == null && state == NetState.online) {
+    if (_inFlight == null &&
+        state == NetState.online &&
+        _onlineGeneration == _networkGeneration) {
       return Future.value(ConnectOutcome.alreadyOnline);
     }
     return _single(source, () => _connect(source));
@@ -355,10 +521,27 @@ class AutoConnectService extends ChangeNotifier {
     } finally {
       _inFlight = null;
       _notify();
+      if (_networkCheckPending && !_disposed) {
+        _networkCheckPending = false;
+        final source = _pendingCheckSource ?? 'network-followup';
+        _pendingCheckSource = null;
+        _scheduleNetworkCheck(
+          source,
+          const Duration(milliseconds: 300),
+          networkChange: true,
+          queueIfBusy: true,
+        );
+      }
     }
   }
 
-  Future<ConnectOutcome> _connect(String source) async {
+  Future<ConnectOutcome> _connect(
+    String source, {
+    int? networkGeneration,
+    CurrentNetwork? knownNetwork,
+    String? knownSsid,
+  }) async {
+    final generation = networkGeneration ?? _networkGeneration;
     log('开始检查（来源: $source）');
     if (state != NetState.online) {
       _updateStatus(NetState.checking, detail: '正在连接…');
@@ -369,9 +552,13 @@ class AutoConnectService extends ChangeNotifier {
       // 唤醒后系统网卡枚举滞后，常把真实 WiFi 误报为 none，认证必须照发。
       return await _doLogin(
         totalSw,
+        networkGeneration: generation,
         force: source == 'manual' || source == 'wake',
+        knownNetwork: knownNetwork,
+        knownSsid: knownSsid,
       ).timeout(_overallTimeout);
     } on TimeoutException {
+      if (_isStale(generation)) return _discardStale(generation);
       log('连接超时（${_overallTimeout.inSeconds}s），请重试');
       _updateStatus(
         NetState.unknown,
@@ -379,6 +566,7 @@ class AutoConnectService extends ChangeNotifier {
       );
       return ConnectOutcome.portalUnreachable;
     } catch (e) {
+      if (_isStale(generation)) return _discardStale(generation);
       log('连接异常: $e');
       _updateStatus(NetState.unknown, detail: '连接异常: $e');
       return ConnectOutcome.failed;
@@ -398,16 +586,42 @@ class AutoConnectService extends ChangeNotifier {
 
   Future<void> _retryTick() async {
     if (_disposed) return;
-    final outcome = await connectOnce(source: 'retry');
-    if (_disposed) return;
+    _retryTimer = null;
+    final generation = _networkGeneration;
+    final outcome = await checkAndConnect(source: 'retry');
+    if (_disposed || _isStale(generation)) return;
+    await _handleAutoOutcome(outcome, generation);
+  }
+
+  /// 统一处理自动检查的失败保护与退避续约。
+  /// [generation] 对应的网络已经变化时直接丢弃结果，交由换网后的补查处理。
+  Future<void> _handleAutoOutcome(
+    ConnectOutcome outcome,
+    int generation,
+  ) async {
+    if (_disposed || _isStale(generation)) return;
     if (outcome.isGood) {
-      _authFailStreak = 0;
-      _transportRetries = 0;
+      _recordSuccess();
       return;
     }
 
     if (outcome == ConnectOutcome.noAccount) {
       log('已停止自动重试：本地没有账号');
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      return;
+    }
+
+    if (outcome == ConnectOutcome.notOnCampus) {
+      // 非校园链路没有可重试的目标，等下一轮网络变化事件再检查。
+      _authFailStreak = 0;
+      final network = await probeNetwork();
+      if (_disposed || _isStale(generation)) return;
+      if (network != null && network.type == NetworkType.cellular) {
+        log('网络类型 ${network.type.name}，暂停自动重试，等待网络切换');
+      }
+      _retryTimer?.cancel();
+      _retryTimer = null;
       return;
     }
 
@@ -419,17 +633,21 @@ class AutoConnectService extends ChangeNotifier {
           '请检查学号、密码与运营商',
         );
         _updateStatus(NetState.campusBlocked, detail: '认证失败，请检查账号信息');
+        _retryTimer?.cancel();
+        _retryTimer = null;
         return;
       }
     } else if (outcome == ConnectOutcome.unverified) {
       log('缺少离线页面长度基准，已停止自动重试；请在设置中获取最新长度');
+      _retryTimer?.cancel();
+      _retryTimer = null;
       return;
-    } else if (outcome == ConnectOutcome.portalUnreachable ||
-        outcome == ConnectOutcome.notOnCampus) {
+    } else if (outcome == ConnectOutcome.portalUnreachable) {
       _authFailStreak = 0;
       // 蜂窝时重试毫无意义，等 NLM 事件把网络切回来再试，避免锁屏 doze 期间空转。
       // none 不在此列：门前未认证的校园 WiFi 系统本来就报 none。
       final network = await probeNetwork();
+      if (_disposed || _isStale(generation)) return;
       if (network != null && network.type == NetworkType.cellular) {
         log('网络类型 ${network.type.name}，暂停自动重试，等待网络切换');
         return;
@@ -440,9 +658,12 @@ class AutoConnectService extends ChangeNotifier {
           log('认证服务器连续 $_transportRetries 次不可达，已停止自动重试');
           _updateStatus(
             NetState.unknown,
-            detail: '认证服务器连续 $_transportRetries 次不可达，已暂停自动重试；'
+            detail:
+                '认证服务器连续 $_transportRetries 次不可达，已暂停自动重试；'
                 '请检查是否开启代理或 VPN',
           );
+          _retryTimer?.cancel();
+          _retryTimer = null;
           return;
         }
       }
@@ -450,10 +671,16 @@ class AutoConnectService extends ChangeNotifier {
       _authFailStreak = 0;
     }
 
+    // 自动重试关闭时仍完成事件触发的单次检查，但不安排后续重试。
+    if (!_settingsLoaded.autoRetry || _disposed) return;
     final delay = _policy.delayFor(_attempt);
     _attempt += 1;
     log('${outcome.label}，${delay.inSeconds}s 后重试（第 $_attempt 次）');
-    _retryTimer = Timer(delay, _retryTick);
+    _retryTimer?.cancel();
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      unawaited(_retryTick());
+    });
   }
 
   RetryPolicy get _policy => RetryPolicy(
@@ -473,15 +700,30 @@ class AutoConnectService extends ChangeNotifier {
     if (_inFlight != null || _refreshing) return state;
     _refreshing = true;
     _notify();
+    final generation = _networkGeneration;
     final sw = Stopwatch()..start();
     try {
-      await _readSsid();
+      final network = await probeNetwork();
+      if (_isStale(generation)) return state;
+      final ssid = network != null
+          ? network.ssid.trim().replaceAll('"', '')
+          : await _readSsid();
+      if (_isStale(generation)) return state;
+      _applySnapshot(network, ssid, generation);
       _checker.offlinePageLength = _settingsLoaded.offlinePageLength;
       final result = await _safeCheck().timeout(_overallTimeout);
+      if (_isStale(generation)) {
+        log('状态检测期间网络已变化，丢弃旧结果');
+        return state;
+      }
       _applyCheck(result);
-      log('${sw.elapsedMilliseconds}ms | 刷新状态（来源 $source）→ ${_describe(result)}');
+      if (result.state == NetState.online) _recordSuccess();
+      log(
+        '${sw.elapsedMilliseconds}ms | 刷新状态（来源 $source）→ ${_describe(result)}',
+      );
       return state;
     } on TimeoutException {
+      if (_isStale(generation)) return state;
       log('状态检测超时（${_overallTimeout.inSeconds}s）');
       _updateStatus(
         NetState.unknown,
@@ -544,11 +786,11 @@ class AutoConnectService extends ChangeNotifier {
   Future<String> _readSsid() async {
     try {
       final raw = await _currentSsid?.call();
-      _lastSsid = raw?.trim().replaceAll('"', '') ?? '';
+      return raw?.trim().replaceAll('"', '') ?? '';
     } catch (_) {
       // 保留上一次已知 SSID
+      return _lastSsid ?? '';
     }
-    return _lastSsid ?? '';
   }
 
   bool _isCampusSsid(String ssid) {
@@ -572,7 +814,7 @@ class AutoConnectService extends ChangeNotifier {
   }
 
   void _applyCheck(CheckResult result) {
-    final onCampus = _isCampusSsid(_lastSsid ?? '');
+    final onCampus = _effectiveOnCampus(_lastSsid ?? '');
     NetState visible;
     String? detail;
     if (result.failure != null) {
@@ -598,10 +840,97 @@ class AutoConnectService extends ChangeNotifier {
   void _updateStatus(NetState next, {String? detail}) {
     statusDetail = detail;
     state = next;
+    _onlineGeneration = next == NetState.online ? _networkGeneration : null;
     _notify();
   }
 
   // ─── 网络事件 ───────────────────────────────────────
+
+  void requestNetworkCheck(String source, {bool networkChanged = false}) {
+    if (_disposed) return;
+    if (networkChanged) {
+      _markNetworkChanged('网络变化');
+    }
+    if (!_initialized) {
+      _deferredCheckSource = source;
+      _deferredNetworkChanged = _deferredNetworkChanged || networkChanged;
+      return;
+    }
+    if (networkChanged) {
+      if (_inFlight != null) {
+        _networkCheckTimer?.cancel();
+        _networkCheckTimer = null;
+        _networkCheckPending = true;
+        _pendingCheckSource = source;
+      } else {
+        _scheduleNetworkCheck(
+          source,
+          const Duration(milliseconds: 700),
+          networkChange: true,
+          queueIfBusy: true,
+        );
+      }
+      return;
+    }
+    // 前台聚焦 / 启动等非换网触发：
+    // - 已有请求在途或已排期时直接合并；
+    // - 自动重试正在退避时不打断其节奏，也不绕过失败保护上限。
+    if (_inFlight != null) return;
+    if (_failureProtected) {
+      log('处于失败保护中，跳过 $source 触发的检查');
+      return;
+    }
+    if (_retryTimer != null || _networkCheckTimer != null) return;
+    _scheduleNetworkCheck(
+      source,
+      const Duration(milliseconds: 700),
+      networkChange: false,
+      queueIfBusy: false,
+    );
+  }
+
+  void _scheduleNetworkCheck(
+    String source,
+    Duration delay, {
+    required bool networkChange,
+    required bool queueIfBusy,
+  }) {
+    _networkCheckTimer?.cancel();
+    final generation = _networkGeneration;
+    _networkCheckTimer = Timer(delay, () {
+      _networkCheckTimer = null;
+      if (_disposed || _isStale(generation)) return;
+      if (_inFlight != null) {
+        if (queueIfBusy) {
+          _networkCheckPending = true;
+          _pendingCheckSource = source;
+        }
+        return;
+      }
+      unawaited(
+        _runScheduledCheck(source, generation, networkChange: networkChange),
+      );
+    });
+  }
+
+  Future<void> _runScheduledCheck(
+    String source,
+    int generation, {
+    required bool networkChange,
+  }) async {
+    if (_disposed || _isStale(generation)) return;
+    if (!networkChange && (_failureProtected || _retryTimer != null)) return;
+    final outcome = await checkAndConnect(source: source);
+    if (_disposed || _isStale(generation)) return;
+    await _handleAutoOutcome(outcome, generation);
+  }
+
+  void _markNetworkChanged(String reason) {
+    _networkGeneration++;
+    _lastIp = null;
+    _lastIpGeneration = null;
+    _resetFailures(reason);
+  }
 
   /// 换网后旧的失败累计属于上一个网络，必须清零。
   ///
@@ -609,6 +938,8 @@ class AutoConnectService extends ChangeNotifier {
   void _resetFailures(String reason) {
     _attempt = 0;
     _transportRetries = 0;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     if (_authFailStreak == 0) return;
     log('$reason，重置连续失败计数（此前 $_authFailStreak 次）');
     _authFailStreak = 0;
@@ -616,17 +947,10 @@ class AutoConnectService extends ChangeNotifier {
 
   void _onNetworkEvent(NlmNetworkEvent event) {
     if (_disposed) return;
-    final previousSsid = _lastSsid;
     log('NLM 事件: ${event.event} (type=${event.type.name}, ssid=${event.ssid})');
+    _networkRevision++;
     if (event.ssid.isNotEmpty) {
       _lastSsid = event.ssid.trim().replaceAll('"', '');
-    }
-    if (event.isDisconnected) {
-      _resetFailures('WiFi 断开');
-    } else if (event.ssid.isNotEmpty &&
-        previousSsid != null &&
-        _lastSsid != previousSsid) {
-      _resetFailures('网络变化 → $_lastSsid');
     }
 
     if (event.isWake) {
@@ -643,24 +967,29 @@ class AutoConnectService extends ChangeNotifier {
         if (_disposed) return;
         if (state != NetState.online) unawaited(reconnectAfterWake());
       });
-    } else if (event.isConnected) {
-      // 「默认网络改为蜂窝」也会发 connected（ssid 为空）。此时校园网必然已断，
-      // 但不能让卡片继续停在「已在线 / 旧 SSID」，也不需要发起认证或排重试。
-      // none 不跳过：门前未认证的校园 WiFi 系统就报 none，跳过等于永不认证。
-      if (event.type == NetworkType.cellular) {
-        log('默认网络切换为 ${event.type.name}，跳过认证');
-        cancelAutoRetry();
-        _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
-        return;
-      }
-      startAutoRetry();
-      unawaited(connectOnce(source: 'event'));
-    } else if (event.isDisconnected) {
-      // WiFi 断开不等于没网（可能还有以太网），交给 portal 重新判定。
-      _updateStatus(NetState.unknown, detail: 'WiFi 已断开，重新检测…');
-      cancelAutoRetry();
-      unawaited(refreshState(source: 'event'));
+      return;
     }
+    if (event.isSuspend) return;
+    if (!event.isConnected && !event.isDisconnected) return;
+
+    if (event.type != NetworkType.unknown) {
+      _lastNetworkType = event.type;
+    }
+
+    if (event.isConnected && event.type == NetworkType.cellular) {
+      _markNetworkChanged('切换到蜂窝网络');
+      _networkCheckTimer?.cancel();
+      _networkCheckTimer = null;
+      _networkCheckPending = false;
+      _pendingCheckSource = null;
+      log('默认网络切换为 ${event.type.name}，跳过认证');
+      _updateStatus(NetState.noCampusWifi, detail: '当前为移动数据，未连接校园网');
+      return;
+    }
+
+    // WLAN / 默认路由快照变化：统一重新探测 portal，不复用旧在线状态。
+    _updateStatus(NetState.unknown, detail: '网络已变化，重新检查…');
+    requestNetworkCheck('event', networkChanged: true);
   }
 
   /// 休眠唤醒后强制重新认证：最多重试 3 次，间隔 5 秒。
@@ -689,6 +1018,7 @@ class AutoConnectService extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retryTimer?.cancel();
+    _networkCheckTimer?.cancel();
     _nlmSubscription?.cancel();
     // 退出前把排队中的日志落盘，否则最后几条（往往正是失败原因）会丢。
     final store = _logStore;
